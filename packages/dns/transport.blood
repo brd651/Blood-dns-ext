@@ -156,6 +156,8 @@ pub fn resolve(server: Server, name: Name, kind: QueryType, deadline: u64) -> An
   let count = n.to_u64()
   if count < 12 { continue }
   if u16be(reply,0) != id { continue }
+  let available = if count > reply.len() { reply.len() } else { count }
+  if !match_question(reply[0..available],id,name,kind) { continue }
   if count > reply.len() || (reply[2] & 2) != 0 {
    let bytes = tcp_query(server,request[0..size],mut reply,deadline)?
    return response(reply[0..bytes],id,name,kind)?
@@ -168,6 +170,7 @@ pub fn resolve(server: Server, name: Name, kind: QueryType, deadline: u64) -> An
 /// Preserve validated authority SOA metadata alongside the wire outcome.
 pub struct ClassifiedAnswer {
  pub answers: Option<Answers>, pub error: Option<Error>, pub negative: Option<(Negative,u32)>,
+ pub proof: Option<NegativeProof>,
 }
 pub fn resolve_classified(server: Server, name: Name, kind: QueryType, deadline: u64) -> ClassifiedAnswer
  needs { Linux, std.Unsafe } fails { Error } {
@@ -190,15 +193,18 @@ pub fn resolve_classified(server: Server, name: Name, kind: QueryType, deadline:
   if n < 0 { let code = errno(); if code == 4 || code == 11 { continue }; fail Error.Os { code } }
   let count = n.to_u64()
   if count < 12 || u16be(reply,0) != id { continue }
+  let available = if count > reply.len() { reply.len() } else { count }
+  if !match_question(reply[0..available],id,name,kind) { continue }
   let length = count
   if count > reply.len() || (reply[2] & 2) != 0 {
    length = tcp_query(server,request[0..size],mut reply,deadline)?
   }
   let negative = negative_ttl(reply[0..length],id,name,kind)
+  let proof = negative_proof(reply[0..length],id,name,kind)
   return match try response(reply[0..length],id,name,kind) {
-   .Ok(a) => ClassifiedAnswer { answers: .Some(a), error: .None, negative },
-   .Err(e) => ClassifiedAnswer { answers: .None, error: .Some(e), negative },
+   .Ok(a) => ClassifiedAnswer { answers: .Some(a), error: .None, negative, proof },
+   .Err(e) => ClassifiedAnswer { answers: .None, error: .Some(e), negative, proof },
   }
  }
- ClassifiedAnswer { answers: .None, error: .Some(.Protocol), negative: .None }
+ ClassifiedAnswer { answers: .None, error: .Some(.Protocol), negative: .None, proof: .None }
 }

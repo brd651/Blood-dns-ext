@@ -12,6 +12,20 @@ priv fn u32be(data: [u8], p: u64) -> u32 {
  (data[p].to_u32() << 24) | (data[p+1].to_u32() << 16) |
  (data[p+2].to_u32() << 8) | data[p+3].to_u32()
 }
+priv fn ttl_value(value: u32) -> u32 { if (value & 0x80000000) != 0 { 0 } else { value } }
+/// Validate the complete question before accepting truncation or answer data.
+pub fn match_question(data: [u8], id: u16, name: Name, kind: QueryType) -> bool {
+ match_question_code(data,id,name,qcode(kind))
+}
+priv fn match_question_code(data: [u8], id: u16, name: Name, code: u16) -> bool {
+ if data.len() < 12 || u16be(data,0) != id || (data[2] & 0xf8) != 0x80 || u16be(data,4) != 1 { return false }
+ let decoded = try decode_name(data,12)
+ match move decoded {
+  .Err(_) => false,
+  .Ok((question,after)) => question.same(name) && after <= data.len() && data.len()-after >= 4 &&
+    u16be(data,after) == code && u16be(data,after+2) == 1,
+ }
+}
 priv fn put16(mut data: [u8], p: u64, value: u16) {
  data[p] = (value >> 8).to_u8(); data[p+1] = value.to_u8()
 }
@@ -116,6 +130,7 @@ priv fn be64(data: [u8], p: u64) -> u64 {
 pub fn response(data: [u8], id: u16, name: Name, kind: QueryType) -> Answers fails { Error } {
  if data.len() < 12 { fail Error.Incomplete }
  if u16be(data,0) != id || (data[2] & 0xf8) != 0x80 { fail Error.Protocol }
+ if !match_question(data,id,name,kind) { fail Error.Protocol }
  if (data[2] & 2) != 0 { fail Error.Truncated }
  let code = data[3] & 15
  if u16be(data,4) != 1 { fail Error.Protocol }
@@ -133,7 +148,7 @@ pub fn response(data: [u8], id: u16, name: Name, kind: QueryType) -> Answers fai
   if next > data.len() || data.len()-next < 10 { fail Error.Incomplete }
   let typ = u16be(data,next)
   let cls = u16be(data,next+2)
-  let ttl = u32be(data,next+4)
+  let ttl = ttl_value(u32be(data,next+4))
   let size = u16be(data,next+8).to_u64()
   p = next+10
   if size > data.len()-p { fail Error.Incomplete }

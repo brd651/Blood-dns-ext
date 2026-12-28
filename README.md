@@ -1,4 +1,15 @@
-# Blood DNS 1.2.0
+# Blood DNS 1.3.0
+
+Normalize TTLs, expire results from receipt, reject mismatched questions
+before TCP fallback and scope negative answers to validated names or types.
+Add coordinated dual-family lookups, bounded discovery queries, literal
+and search handling and an explicit EDNS(0) profile.
+
+Callers constructing `ClassifiedAnswer` literals must supply `proof: .None`
+when no validated negative proof is available. Use `HostLookup` for
+concurrent families and the nanosecond cache for precise expiry. The
+synchronous convenience path shares its deadline between sequential
+families.
 
 [Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
 
@@ -94,10 +105,10 @@ session. The owner still enforces the deadline and drives cancellation.
 
 ## Release checks
 
-Run `make qualify` to build and check the 1.2.0 artifacts. See the
+Run `make qualify` to build and check the 1.3.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[API snapshot](docs/api-1.2.txt) records the package grants and declarations.
+[API snapshot](docs/api-1.3.txt) records the package grants and declarations.
 
 ## Coordinated resolution
 
@@ -139,3 +150,42 @@ a descriptor switch before registering the replacement. A subscriber deadline
 can expire independently of the upstream deadline. On completion or timeout,
 detach registrations and cancel each ticket. Retain the previous configuration
 generation until its outstanding work has drained.
+
+## Resolution contracts
+
+Decoded RR TTLs with the high bit set are treated as zero. A validated
+zero-lifetime replacement retires the previous cache entry. Use the
+nanosecond `PolicyCache.get_at`, `put_positive_at` and `put_negative_at` APIs
+for exact monotonic expiry. Publication retains the receipt timestamp and
+cannot extend an older result. The older second-based APIs remain available
+for existing consumers and use a separate cache.
+
+Validated NXDOMAIN applies to the terminal name across A and AAAA. NODATA
+remains type-specific. `negative_proof` follows bounded unambiguous CNAMEs
+and accepts an enclosing IN authority SOA. Missing or ambiguous authority
+data does not establish a negative cache entry. Responses must match the
+entire question before a truncated UDP response can trigger TCP fallback.
+
+`HostLookup.start` starts both address families through a coordinator under
+one deadline. Drive each returned `ticket` with the coordinator and detach
+readiness registrations before `collect`. Collection can replace a ticket
+when following a CNAME. Reattach changed tickets. `result` returns a
+`HostOutcome` when both families finish. Partial policy retains successful
+families and strict policy reports temporary failures with both outcomes.
+Close the lookup after detaching all registrations.
+
+`discover` provides bounded SRV, TXT, PTR, MX, NS and CNAME queries.
+`ConfigSnapshot.resolve_text` applies the configured search order under one
+deadline and handles unscoped numeric literals. Use `parse_literal` to retain
+numeric IPv6 scope IDs. Named interface scopes require caller resolution.
+
+### Optional EDNS(0)
+
+`EdnsProfile.new` accepts UDP payload sizes from 512 through 1232 bytes.
+`resolve_edns` and `discover_edns` explicitly opt into one root OPT record
+with version zero, zero flags and no options. Ordinary resolution defaults
+remain unchanged. Responses are bounded to 16 KiB over TCP. A matching
+truncated or oversized UDP reply triggers one same-server TCP exchange under
+the original deadline. Responses without OPT are accepted as ordinary DNS.
+Duplicate OPT, nonzero EDNS version, flags, extended RCODE or option data
+are rejected. There is no automatic downgrade or unchecked retry.

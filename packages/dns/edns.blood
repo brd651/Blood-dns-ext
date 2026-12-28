@@ -1,0 +1,100 @@
+namespace blood_dns
+
+/// Opt-in EDNS(0) UDP size. No DNSSEC flags or options are sent.
+@derive(Copy)
+pub struct EdnsProfile { priv udp_payload: u16 }
+pub fn EdnsProfile.new(udp_payload: u16) -> EdnsProfile fails { Error } {
+ if udp_payload < 512 || udp_payload > 1232 { fail Error.Invalid }
+ EdnsProfile { udp_payload }
+}
+priv struct EdnsReply { bytes: [u8;16384], len: u64, received_ns: u64 }
+priv fn validate_edns(data: [u8]) -> bool {
+ if data.len() < 12 { return false }
+ let questions = u16be(data,4).to_u64()
+ let answers = u16be(data,6).to_u64()
+ let authority = u16be(data,8).to_u64()
+ let additional = u16be(data,10).to_u64()
+ if questions != 1 || answers+authority+additional > MAX_RECORDS { return false }
+ let (_,after) = (try decode_name(data,12)).ok() ?? return false
+ if after > data.len() || data.len()-after < 4 { return false }
+ let p = after+4
+ let opt = false
+ for i in 0..answers+authority+additional {
+  let (owner,next) = (try decode_name(data,p)).ok() ?? return false
+  if next > data.len() || data.len()-next < 10 { return false }
+  let typ = u16be(data,next)
+  let size = u16be(data,next+8).to_u64()
+  p = next+10
+  if size > data.len()-p { return false }
+  if typ == 41 {
+   if i < answers+authority || opt || owner.wire().len() != 1 { return false }
+   // Extended RCODE, version, flags and option data must all be zero.
+   if u32be(data,next+4) != 0 || size != 0 { return false }
+   opt = true
+  }
+  p += size
+ }
+ p == data.len()
+}
+priv fn edns_exchange(server: Server, name: Name, code: u16, profile: EdnsProfile, deadline: u64) -> EdnsReply
+ needs { Linux, std.Unsafe } fails { Error } {
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let id = random_id()?
+ let request = [0u8;523]
+ let base = query(mut request,id,name,.A)?
+ put16(mut request,base-4,code)
+ // One root-owned OPT pseudo-RR, EDNS version zero, zero flags and RDLEN.
+ put16(mut request,base+1,41)
+ put16(mut request,base+3,profile.udp_payload)
+ request[11] = 1
+ let size = base+11
+ let fd = open_socket(server,false,deadline)?
+ defer { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0) }
+ ready(fd,4,deadline)?
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let sent = Linux.sendto(fd,request[0..size],size,0x4000,0,0)
+ if sent < 0 { fail os_error() }
+ if sent.to_u64() != size { fail Error.Protocol }
+ let reply = [0u8;16384]
+ loop {
+  ready(fd,1,deadline)?
+  let n = Linux.recvfrom(fd,mut reply,16384,0x20,0,0)
+  if n < 0 { if would_block() { continue }; fail os_error() }
+  let count = n.to_u64()
+  let available = if count > 16384 { 16384u64 } else { count }
+  if !match_question_code(reply[0..available],id,name,code) { continue }
+  let length = count
+  if count > profile.udp_payload.to_u64() || (reply[2] & 2) != 0 {
+   length = tcp_query(server,request[0..size],mut reply,deadline)?
+   if !match_question_code(reply[0..length],id,name,code) { fail Error.Protocol }
+  }
+  // Ordinary error responses retain their DNS error code. Validate OPT on
+  // successful responses before exposing any answer.
+  if !validate_edns(reply[0..length]) { fail Error.Protocol }
+  return EdnsReply { bytes: reply, len: length, received_ns: std.perf.now_ns() }
+ }
+ EdnsReply { bytes: [0u8;16384], len: 0, received_ns: 0 }
+}
+/// Resolve an address query with an explicitly selected EDNS(0) profile.
+pub fn resolve_edns(server: Server, name: Name, kind: QueryType, profile: EdnsProfile, deadline: u64) -> Answers
+ needs { Linux, std.Unsafe } fails { Error } {
+ let reply = edns_exchange(server,name,qcode(kind),profile,deadline)?
+ response(reply.bytes[0..reply.len],u16be(reply.bytes,0),name,kind)?
+}
+/// Typed discovery with EDNS(0), bounded aliases and one original deadline.
+pub fn discover_edns(server: Server, name: Name, kind: DiscoveryType, profile: EdnsProfile, deadline: u64) -> DiscoveryAnswers
+ needs { Linux, std.Unsafe } fails { Error } {
+ let current = name
+ let seen: Vec<Name> = []
+ let until = std.u64.MAX
+ for _ in 0..16 {
+  for prior in seen { if prior.same(current) { fail Error.Protocol } }
+  seen.push(current)
+  let reply = edns_exchange(server,current,discovery_code(kind),profile,deadline)?
+  let result = discovery_parse(reply.bytes[0..reply.len],u16be(reply.bytes,0),current,kind,reply.received_ns)?
+  if result.expires_at_ns < until { until = result.expires_at_ns }
+  if result.alias is .Some(next) { current = next; continue }
+  return DiscoveryAnswers { records: result.records, expires_at_ns: until, alias: .None }
+ }
+ fail Error.Protocol
+}

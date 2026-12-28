@@ -12,6 +12,7 @@ priv struct Work {
  subscribers: Vec<Subscriber>, done: bool,
  servers: Vec<Server>, attempt: u64, attempts: u32, slice_ns: u64,
  upstream_deadline: u64, retired: Option<AsyncQuery>,
+ completed_ns: u64,
 }
 pub struct ResolverCoordinator {
  priv slots: Vec<Work>, priv capacity: u64, priv max_subscribers: u64,
@@ -70,7 +71,7 @@ priv fn subscribe_policy(mut c: ResolverCoordinator, servers: Vec<Server>, attem
  subscribers.push(Subscriber { id, deadline })
  let work = Work { name, kind, config_generation, generation: c.generation, query: .Some(query),
   result: .None, error: .None, subscribers, done: false, servers: servers.clone(), attempt: 0,
-  attempts, slice_ns, upstream_deadline, retired: .None }
+  attempts, slice_ns, upstream_deadline, retired: .None, completed_ns: 0 }
  if i == c.slots.len() { c.slots.push(work) } else { c.slots[i] = work }
  Subscription { instance: c.instance, slot: i, generation: c.generation, id }
 }
@@ -102,6 +103,10 @@ pub fn ResolverCoordinator.interest(c: ResolverCoordinator, t: Subscription) -> 
  if subscriber_index(c,t).is_none() { return 0 }
  if c.slots[t.slot].query is .Some(q) { q.interest() } else { 0 }
 }
+pub fn ResolverCoordinator.received_at(c: ResolverCoordinator, t: Subscription) -> Option<u64> {
+ if subscriber_index(c,t).is_none() || !c.slots[t.slot].done { .None }
+ else { .Some(c.slots[t.slot].completed_ns) }
+}
 /// Drive once on readiness. Re-register if the descriptor changes on TCP fallback.
 pub fn ResolverCoordinator.advance(mut c: ResolverCoordinator, t: Subscription)
  needs { Linux, std.Unsafe } {
@@ -110,8 +115,8 @@ pub fn ResolverCoordinator.advance(mut c: ResolverCoordinator, t: Subscription)
   let q = view.clone()
   match try q.advance() {
    .Ok(.None) => (),
-   .Ok(.Some(a)) => { c.slots[t.slot].result = .Some(a); c.slots[t.slot].done = true },
-   .Err(e) => { c.slots[t.slot].error = .Some(e); c.slots[t.slot].done = true; c.failures = increment(c.failures) },
+   .Ok(.Some(a)) => { c.slots[t.slot].result = .Some(a); c.slots[t.slot].done = true; c.slots[t.slot].completed_ns = std.perf.now_ns() },
+   .Err(e) => { c.slots[t.slot].error = .Some(e); c.slots[t.slot].done = true; c.slots[t.slot].completed_ns = std.perf.now_ns(); c.failures = increment(c.failures) },
   }
   c.slots[t.slot].query = .Some(q)
  }
@@ -153,15 +158,15 @@ pub fn ResolverCoordinator.cache_result(c: ResolverCoordinator, t: Subscription,
  let work = c.slots[t.slot]
  let changed = false
  if work.query is .Some(q) {
-  if q.negative() is .Some((reason,ttl)) {
-   changed = cache.put_negative(work.name,work.kind,work.config_generation,reason,ttl,now/1000000000)
+  if q.proof() is .Some(proof) {
+   changed = cache.put_negative_at(proof.terminal,work.kind,work.config_generation,proof.reason,proof.ttl,work.completed_ns)
   }
  }
  if work.result is .Some(a) {
-  if cache.put_positive(work.name,work.kind,work.config_generation,a,now/1000000000) { changed = true }
+  if cache.put_positive_at(work.name,work.kind,work.config_generation,a,expiry(work.completed_ns,a.ttl),work.completed_ns) { changed = true }
  }
  if work.error is .Some(e) {
-  if cache.backoff(work.name,work.kind,work.config_generation,e,now) { changed = true }
+  if cache.backoff(work.name,work.kind,work.config_generation,e,work.completed_ns) { changed = true }
  }
  changed
 }

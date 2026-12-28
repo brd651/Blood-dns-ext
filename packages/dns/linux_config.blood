@@ -87,12 +87,11 @@ priv fn cached_family(mut c: CachedResolver, name: Name, kind: QueryType, deadli
  needs { Linux, std.Unsafe } {
  let now = std.perf.now_ns()
  let generation = c.snapshot.generation
- if c.cache.get(name,kind,generation,now/1000000000) is .Some(hit) {
+ if c.cache.get_at(name,kind,generation,now) is .Some(hit) {
   match hit {
-   (.Some(a),_) => return .Found { answers: a, expires_at_ns: expiry(now,a.ttl) },
-   (_, .Some(.NameMissing)) => return .Failed { error: Error.Response { code: 3 } },
-   (_, .Some(.TypeMissing)) => return .Found { answers: Answers { addresses: [], ttl: 0, alias: .None }, expires_at_ns: now },
-   _ => (),
+   .Positive { answers, expires_at_ns } => return .Found { answers, expires_at_ns },
+   .Negative { reason: .NameMissing, .. } => return .Failed { error: Error.Response { code: 3 } },
+   .Negative { reason: .TypeMissing, .. } => return .Found { answers: Answers { addresses: [], ttl: 0, alias: .None }, expires_at_ns: now },
   }
  }
  if now >= deadline { return .Failed { error: .Timeout } }
@@ -100,6 +99,7 @@ priv fn cached_family(mut c: CachedResolver, name: Name, kind: QueryType, deadli
  let current = name
  let seen: Vec<Name> = []
  let ttl = 0xffffffffu32
+ let until = std.u64.MAX
  for _ in 0..16 {
   for previous in seen { if previous.same(current) { return .Failed { error: .Protocol } } }
   seen.push(current)
@@ -111,8 +111,8 @@ priv fn cached_family(mut c: CachedResolver, name: Name, kind: QueryType, deadli
    },
    .Ok(result) => {
     let now = std.perf.now_ns()
-    if current.same(name) && result.negative is .Some((reason,lifetime)) {
-     let _ = c.cache.put_negative(name,kind,generation,reason,lifetime,now/1000000000)
+    if result.proof is .Some(proof) {
+     let _ = c.cache.put_negative_at(proof.terminal,kind,generation,proof.reason,proof.ttl,now)
     }
     if result.error is .Some(error) {
      let _ = c.cache.backoff(name,kind,generation,error,now)
@@ -120,10 +120,12 @@ priv fn cached_family(mut c: CachedResolver, name: Name, kind: QueryType, deadli
     }
     let .Some(a) = result.answers else { return .Failed { error: .Protocol } }
     if a.ttl < ttl { ttl = a.ttl }
+    let received_until = expiry(now,a.ttl)
+    if received_until < until { until = received_until }
     if a.len() > 0 {
      let answer = Answers { addresses: a.addresses, ttl, alias: .None }
-     let _ = c.cache.put_positive(name,kind,generation,answer,now/1000000000)
-     return .Found { answers: answer, expires_at_ns: expiry(now,ttl) }
+     let _ = c.cache.put_positive_at(name,kind,generation,answer,until,now)
+     return .Found { answers: answer, expires_at_ns: until }
     }
     if a.alias is .Some(next) { current = next; continue }
     return .Found { answers: a, expires_at_ns: now }
@@ -152,4 +154,66 @@ pub fn CachedResolver.replace(mut c: CachedResolver, snapshot: ConfigSnapshot, c
  let cache = PolicyCache.new(capacity,max_ttl,snapshot.generation)?
  c.snapshot = snapshot.clone()
  c.cache = cache
+}
+
+pub struct LiteralAddress { pub address: Ip, pub scope: u32 }
+/// Parse IPv4, IPv6, embedded IPv4 and numeric IPv6 scope IDs.
+pub fn parse_literal(text: [u8]) -> Option<LiteralAddress> {
+ if text.len() == 0 || text.len() > 64 { return .None }
+ if ipv4(text) is .Some(ip) { return .Some(LiteralAddress { address: .V4 { addr: ip }, scope: 0 }) }
+ let end = text.len()
+ let scope = 0u32
+ let pos = 0u64
+ while pos < end && text[pos] != 37 { pos += 1 }
+ if pos < end {
+  if pos+1 == end { return .None }
+  for i in pos+1..end {
+   if text[i] < 48 || text[i] > 57 || scope > 429496729 { return .None }
+   let digit = (text[i]-48).to_u32()
+   if scope == 429496729 && digit > 5 { return .None }
+   scope = scope*10+digit
+  }
+  end = pos
+ }
+ if ipv6(text[0..end]) is .Some(ip) { return .Some(LiteralAddress { address: ip, scope }) }
+ let colon: Option<u64> = .None
+ for i in 0..end { if text[i] == 58 { colon = .Some(i) } }
+ let .Some(last) = colon else { return .None }
+ let .Some(v4) = ipv4(text[last+1..end]) else { return .None }
+ let prefix = [0u8;44]
+ if last+4 > 44 { return .None }
+ for i in 0..last+1 { prefix[i] = text[i] }
+ // Parse the same prefix with two zero words, then replace the low 32 bits.
+ prefix[last+1] = 48; prefix[last+2] = 58; prefix[last+3] = 48
+ let .Some(.V6 { hi, lo }) = ipv6(prefix[0..last+4]) else { return .None }
+ .Some(LiteralAddress { address: .V6 { hi, lo: (lo & 0xffffffff00000000u64) | v4.to_u64() }, scope })
+}
+/// Resolve search candidates in configured order within the original deadline.
+/// Scoped literals use parse_literal so callers can retain their interface scope.
+pub fn ConfigSnapshot.resolve_text(mut s: ConfigSnapshot, text: [u8], deadline: u64) -> ResolvedHost
+ needs { Linux, std.Unsafe } fails { Error } {
+ if parse_literal(text) is .Some(literal) {
+  if literal.scope != 0 { fail Error.Invalid }
+  let list: Vec<Ip> = []
+  list.push(literal.address)
+  let found = FamilyResult.Found { answers: Answers { addresses: list, ttl: 0, alias: .None }, expires_at_ns: std.perf.now_ns() }
+  let absent = FamilyResult.Failed { error: .Invalid }
+  let now = std.perf.now_ns()
+  match literal.address {
+   .V4 { .. } => return ResolvedHost { ipv4: found, ipv6: absent, expires_at_ns: now, config_generation: s.generation },
+   .V6 { .. } => return ResolvedHost { ipv4: absent, ipv6: found, expires_at_ns: now, config_generation: s.generation },
+  }
+ }
+ let candidates = s.candidates(text)?
+ let last: Option<ResolvedHost> = .None
+ for candidate in candidates {
+  if std.perf.now_ns() >= deadline { fail Error.Timeout }
+  let result = s.resolve_host(candidate,deadline)
+  let a = match result.ipv4 { .Found { answers, .. } => answers.len() > 0, _ => false }
+  let b = match result.ipv6 { .Found { answers, .. } => answers.len() > 0, _ => false }
+  if a || b { return result }
+  last = .Some(result)
+ }
+ if last is .Some(result) { return result }
+ fail Error.Invalid
 }

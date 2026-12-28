@@ -1,5 +1,17 @@
 # Blood-dns compatibility and validation
 
+## 1.3.0
+
+Native tests cover receipt-time expiry, delayed publication, zero TTL
+replacement and negative answer scope. Scripted loopback peers cover
+question matching, aliases, partial replies, discovery and EDNS(0).
+Run `make adapters` to check coordinator readiness and cancellation.
+Run `python3 tests/dn06_go_compare.py` for the Go 1.27.5 discovery peer.
+The policy cache separates the legacy seconds API from nanosecond entries.
+
+See the [1.3 API snapshot](api-1.3.txt), [migration notes](../CHANGELOG.md)
+and [release checks](release.md).
+
 ## 1.2.0
 
 The coordinator owns sockets independently of its subscribers. The adapter
@@ -8,7 +20,7 @@ tests drive epoll through a UDP-to-TCP switch and check shared work with
 the last ticket. Cached results carry the active configuration generation.
 The peer tests use loopback with explicit local servers.
 
-See [release checks](release.md) and the [current API snapshot](api-1.2.txt).
+See [release checks](release.md) and the [1.2 API snapshot](api-1.2.txt).
 
 ## Historical 1.0.0 baseline
 

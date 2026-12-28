@@ -6,7 +6,7 @@ pub struct AsyncQuery {
  priv id: u16, priv deadline: u64, priv phase: QueryPhase,
  priv request: [u8;514], priv request_len: u64, priv offset: u64,
  priv reply: [u8;16384], priv reply_len: u64,
- priv negative: Option<(Negative,u32)>,
+ priv negative: Option<(Negative,u32)>, priv proof: Option<NegativeProof>,
 }
 priv fn async_socket(server: Server, tcp: bool) -> (i32,bool) needs { Linux, std.Unsafe } fails { Error } {
  let p = alloc(40)?
@@ -34,7 +34,7 @@ pub fn AsyncQuery.start(server: Server, name: Name, kind: QueryType, deadline: u
  request[1] = size.to_u8()
  let (fd,_) = async_socket(server,false)?
  AsyncQuery { fd, retired_fd: -1, server, name, kind, id, deadline, phase: .UdpSend,
-  request, request_len: size, offset: 0, reply: [0u8;16384], reply_len: 0, negative: .None }
+  request, request_len: size, offset: 0, reply: [0u8;16384], reply_len: 0, negative: .None, proof: .None }
 }
 pub fn AsyncQuery.fd(q: AsyncQuery) -> i32 { q.fd }
 pub fn AsyncQuery.interest(q: AsyncQuery) -> u16 {
@@ -62,6 +62,8 @@ pub fn AsyncQuery.advance(mut q: AsyncQuery) -> Option<Answers>
    if n < 0 { if would_block() { return .None }; fail os_error() }
    let size = n.to_u64()
    if size < 12 || u16be(q.reply,0) != q.id { return .None }
+   let available = if size > 16384 { 16384u64 } else { size }
+   if !match_question(q.reply[0..available],q.id,q.name,q.kind) { return .None }
    if size > 16384 || (q.reply[2] & 2) != 0 {
     q.retired_fd = q.fd
     q.fd = -1
@@ -71,6 +73,7 @@ pub fn AsyncQuery.advance(mut q: AsyncQuery) -> Option<Answers>
     q.phase = if pending { .TcpConnect } else { .TcpWrite }
    } else {
     q.negative = negative_ttl(q.reply[0..size],q.id,q.name,q.kind)
+    q.proof = negative_proof(q.reply[0..size],q.id,q.name,q.kind)
     let a = response(q.reply[0..size],q.id,q.name,q.kind)?
     q.phase = .Done
     return .Some(a)
@@ -111,6 +114,7 @@ pub fn AsyncQuery.advance(mut q: AsyncQuery) -> Option<Answers>
    q.offset += n.to_u64()
    if q.offset == q.reply_len {
     q.negative = negative_ttl(q.reply[0..q.reply_len],q.id,q.name,q.kind)
+    q.proof = negative_proof(q.reply[0..q.reply_len],q.id,q.name,q.kind)
     let a = response(q.reply[0..q.reply_len],q.id,q.name,q.kind)?
     q.phase = .Done
     return .Some(a)
@@ -132,3 +136,5 @@ pub fn AsyncQuery.release_retired(mut q: AsyncQuery) needs { Linux } {
   q.retired_fd = -1
  }
 }
+
+pub fn AsyncQuery.proof(q: AsyncQuery) -> Option<NegativeProof> { q.proof }
