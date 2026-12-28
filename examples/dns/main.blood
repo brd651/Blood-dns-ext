@@ -1,0 +1,10 @@
+namespace dns_demo
+pub fn main() -> u8 {
+ let name = blood_dns.Name.parse(b"example.com") catch { _ => return 1 }
+ let buf = [0u8;512]
+ let n = blood_dns.query(mut buf,0x1234,name,.A) catch { _ => return 2 }
+ if n < 17 || buf[0] != 0x12 || buf[1] != 0x34 || buf[5] != 1 { return 3 }
+ let cache = blood_dns.Cache.new(4,60) catch { _ => return 4 }
+ if cache.get(name,.A,0).is_some() { return 5 }
+ 0
+}

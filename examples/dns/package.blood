@@ -1,0 +1,7 @@
+Package {
+ name: "dns_demo"
+ version: "0.1.0"
+ entry: "dns_demo.main"
+ ffi: Ffi {}
+ deps: [Dep { name: "blood_dns", source: .Path { path: "../../packages/dns" }, allow_ffi: true }]
+}

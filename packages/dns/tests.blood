@@ -1,0 +1,114 @@
+namespace blood_dns
+
+priv fn add_a(mut packet: [u8], n: u64) -> u64 fails { Error } {
+ let tail = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01"
+ if n > packet.len() || tail.len() > packet.len()-n { fail Error.NoSpace }
+ packet[2] = 0x81; packet[3] = 0x80; packet[6] = 0; packet[7] = 1
+ for i in 0..tail.len() { packet[n+i] = tail[i] }
+ n+tail.len()
+}
+test "query names compression response and TTL cache" {
+ let name = Name.parse(b"Example.COM.")?
+ let lower_name = Name.parse(b"example.com")?
+ assert name.same(lower_name)
+ assert (try Name.parse(b"a..b")).is_err()
+ assert (try Name.parse(b"bad label")).is_err()
+ let packet = [0u8;512]
+ let n = query(mut packet,0x1234,name,.A)?
+ let size = add_a(mut packet,n)?
+ let answers = response(packet[0..size],0x1234,name,.A)?
+ assert answers.len() == 1 && answers.ttl == 60
+ assert answers.get(0) is .Some(.V4 { addr: 0x7f000001 })
+ assert (try response(packet[0..size],0x1235,name,.A)).is_err()
+ assert (try response(packet[0..size],0x1234,name,.Aaaa)).is_err()
+ let cache = Cache.new(2,30)?
+ cache.put(name,.A,answers,100)
+ let hit = cache.get(lower_name,.A,110)
+ assert hit is .Some(_)
+ if hit is .Some(value) { assert value.ttl == 20 && value.len() == 1 }
+ assert cache.get(name,.A,130).is_none()
+ assert cache.get(name,.Aaaa,110).is_none()
+}
+test "compressed name rejects forward loops and overlong labels" {
+ assert (try decode_name(b"\xc0\x00",0)).is_err()
+ assert (try decode_name(b"\xc0\x02\xc0\x00",0)).is_err()
+ assert (try decode_name(b"\x40",0)).is_err()
+ match try decode_name(b"\x03www\x07example\x00\xc0\x00",13) {
+  .Ok((name,next)) => { assert next == 15 && name.same(Name.parse(b"www.example")?) },
+  .Err(_) => assert false,
+ }
+}
+test "truncated replies and malformed records are explicit" {
+ let name = Name.parse(b"example")?
+ let packet = [0u8;512]
+ let n = query(mut packet,9,name,.A)?
+ let size = add_a(mut packet,n)?
+ assert (try response(packet[0..size-1],9,name,.A)).is_err()
+ packet[2] = 0x83
+ match try response(packet[0..size],9,name,.A) { .Err(.Truncated) => (), _ => assert false }
+ packet[2] = 0x81
+ packet[n] = 0xc0; packet[n+1] = (n & 255).to_u8()
+ assert (try response(packet[0..size],9,name,.A)).is_err()
+}
+
+test "name compression depth and cache expiry at integer boundaries" {
+ let chain = [0u8;260]
+ for i in 1u64..130u64 {
+  let pos = i*2
+  let target = pos-2
+  chain[pos] = 0xc0 | (target >> 8).to_u8()
+  chain[pos+1] = target.to_u8()
+ }
+ assert (try decode_name(chain,258)).is_err()
+ match try decode_name(chain,254) {
+  .Ok((root,next)) => { assert root.same(Name.parse(b".")?) && next == 256 },
+  .Err(_) => assert false,
+ }
+ let name = Name.parse(b"example.com")?
+ let packet = [0u8;512]
+ let n = query(mut packet,7,name,.A)?
+ let size = add_a(mut packet,n)?
+ let answers = response(packet[0..size],7,name,.A)?
+ let cache = Cache.new(1,30)?
+ cache.put(name,.A,answers,std.u64.MAX-2)
+ let hit = cache.get(name,.A,std.u64.MAX-1)
+ assert hit is .Some(_)
+ if hit is .Some(a) { assert a.ttl == 1 }
+ assert cache.get(name,.A,std.u64.MAX).is_none()
+}
+
+test "uncacheable refresh invalidates only the matching name and type" {
+ let name = Name.parse(b"example.com")?
+ let other = Name.parse(b"other.example")?
+ let packet = [0u8;512]
+ let n = query(mut packet,7,name,.A)?
+ let size = add_a(mut packet,n)?
+ let positive = response(packet[0..size],7,name,.A)?
+ let cache = Cache.new(3,60)?
+ cache.put(name,.A,positive,100)
+ cache.put(other,.A,positive,100)
+ let packet6 = [0u8;512]
+ let q6 = query(mut packet6,8,name,.Aaaa)?
+ let tail6 = b"\xc0\x0c\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+ packet6[2] = 0x81; packet6[3] = 0x80; packet6[7] = 1
+ for i in 0..tail6.len() { packet6[q6+i] = tail6[i] }
+ let positive6 = response(packet6[0..q6+tail6.len()],8,name,.Aaaa)?
+ cache.put(name,.Aaaa,positive6,100)
+ // Set the answer TTL to zero.
+ packet[n+6] = 0; packet[n+7] = 0; packet[n+8] = 0; packet[n+9] = 0
+ let zero = response(packet[0..size],7,name,.A)?
+ assert zero.ttl == 0 && zero.len() == 1
+ cache.put(name,.A,zero,101)
+ assert cache.get(name,.A,101).is_none()
+ assert cache.get(other,.A,101).is_some()
+ assert cache.get(name,.Aaaa,101).is_some()
+ cache.put(name,.A,positive,102)
+ // A valid response with no answers is also an invalidation.
+ packet[6] = 0; packet[7] = 0
+ let empty = response(packet[0..n],7,name,.A)?
+ assert empty.len() == 0
+ cache.put(name,.A,empty,103)
+ assert cache.get(name,.A,103).is_none()
+ assert cache.get(other,.A,103).is_some()
+ assert cache.get(name,.Aaaa,103).is_some()
+}
