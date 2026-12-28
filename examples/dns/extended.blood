@@ -1,0 +1,7 @@
+namespace dns_demo
+/// Offline example of configuring a bounded resolver.
+pub fn config_example() -> bool {
+ let config = blood_dns.Config.parse(b"nameserver 127.0.0.1\n") catch { _ => return false }
+ let resolver = config.resolver(2,100000000) catch { _ => return false }
+ resolver.metrics().queries == 0
+}

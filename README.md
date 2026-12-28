@@ -1,49 +1,98 @@
-# Blood DNS
+# Blood DNS 1.0.0
 
-A bounded DNS codec, positive TTL cache and Linux resolver for Blood 0.0.25
-on x86-64. The resolver uses native Linux interfaces and no external libraries.
+Native Blood client resolver and DNS wire codec for Linux x86-64. The
+workspace targets Blood 0.0.25 and its standard library. Build with
+`make verify` and optionally `make static` with the adjacent Blood-runtime
+checkout. Set BLOOD and BLOOD_CC when the tools are outside PATH.
 
-Import `blood_dns`. `Name.parse` accepts ASCII host labels, underscores and
-an optional final dot. Names are compared case-insensitively. `query` writes
-an A or AAAA query into caller storage. `response` checks the transaction,
-question and record bounds, follows answer-section CNAMEs and returns
-addresses with the minimum relevant TTL. Compressed names have bounded
-backward pointer traversal. Unsupported records are skipped. Malformed
-responses, truncation and DNS response codes are reported explicitly.
+## Resolver
 
-For `resolve`, provide `blood_dns.Linux` and `std.Unsafe`. Supply a server
-address in network octet order, its host-order port, a name, query type and
-an absolute `std.perf.now_ns()` deadline. The resolver uses a connected UDP
-socket with a random transaction ID and retries truncated replies over TCP
-within the same deadline. Each call resolves one record type. It does not
-read system resolver configuration, apply search domains or provide DNSSEC
-validation. Configure a trusted server explicitly.
+Import `blood_dns`. Parse a name with `Name.parse`. Construct a
+`Resolver.new` with up to eight explicit servers, one to four attempts and
+a per-attempt time budget in nanoseconds. Provide `blood_dns.Linux` and
+`std.Unsafe` for `lookup` or `addresses`. Pass an absolute
+`std.perf.now_ns()` deadline. The resolver retries across servers within
+that deadline. A truncated UDP response retries over TCP against the same
+server. `addresses` follows aliases across replies with a bounded hop count.
+`dual` queries A and AAAA independently under the same deadline. Metrics
+count logical queries, retries and failures.
 
-`Cache.new` sets a bounded entry count and maximum TTL. `Cache.put` and
-`Cache.get` take monotonic seconds from the caller. Entries expire at the
-specified time, zero-TTL and empty results are not cached, and cache hits
-report remaining TTL. A zero-TTL or empty refresh invalidates the previous
-entry for the same name and query type. The cache is intended for single-owner use.
+`resolve` remains available for a single server and query type. It validates
+transaction IDs, questions and record bounds. Names use ASCII case folding.
+The codec limits records to 256 and compression pointer traversal to 128
+steps. DNSSEC, encrypted DNS and authoritative service are outside scope.
 
-Native tests cover wire encoding, compressed names, malformed records,
-expiry, invalidation, a loopback UDP mock and real UDP-to-TCP fallback on
-the same ephemeral loopback port. The default demo performs a silent
-in-memory self-check without contacting a DNS server.
+## Configuration and caching
 
-## Build on Linux x86-64
+`Config.parse` accepts up to 64 KiB of resolv.conf content with numeric
+IPv4 and hexadecimal IPv6 nameservers. Unsupported directives are counted. `Config.resolver`
+constructs a resolver. `hosts_lookup` accepts hosts-file bytes with IPv4
+and hexadecimal IPv6 addresses and aliases. File access and precedence are controlled by the
+caller. Scoped IPv6 and embedded IPv4 notation are not implemented.
 
-Use Blood 0.0.25 with its bundled standard library, Clang 21, GNU Make
-and coreutils. Set `BLOOD` and `BLOOD_CC` if they are outside PATH.
-`make verify` checks the workspace, runs the native tests at one thread,
-repeats them optimized at four threads with underflow guards and runs
-the release example. The example exits silently on success.
+Explicit Name-based lookups are absolute. Opt into search expansion with
+`Config.search` and `Search.candidates`. Search honors up to six suffixes,
+`options ndots:N` from 0 through 15, and a trailing dot for absolute names.
+The last search or domain directive wins. Callers can try the returned
+candidates under one deadline. Other resolver options are ignored.
 
-```sh
-make verify
-.work/dns_demo
-```
+`Cache` stores positive answers with bounded TTL. `NegativeCache` stores
+explicitly confirmed negative results by name and type. Supply the
+SOA-derived lifetime for authoritative negative answers only. The
+`negative_ttl` helper validates the question and enclosing authority SOA. Do not cache
+timeouts or temporary failures. Both caches take monotonic seconds.
 
-For a separate static build, set `RUNTIME` to a local blood-runtime 1.15.0
-checkout and run `make static` with GNU binutils installed. The default
-path is `../blood-runtime`. The target links the example with the native
-Blood Linux host and checks the executable for dynamic dependencies.
+## Shared work
+
+`Flights` is a bounded, single-owner coordinator. Join a name and type to
+receive an owner or waiter ticket. The owner performs the lookup and calls
+`complete` with either a result or error. Waiters poll their tickets and
+release them when finished or cancelled. The owner must publish cancellation
+if work is abandoned while other waiters remain. Releasing an unfinished
+owner automatically publishes Closed to remaining waiters. Tickets identify
+individual subscribers and their coordinator. Duplicate releases and
+completion by a waiter are rejected.
+Integrate polling with the application's own readiness and scheduling
+mechanism. The coordinator does not start threads or perform network I/O.
+
+## Validation
+
+The native tests include wire boundaries, cache expiry, config parsing,
+shared ticket lifecycle, local UDP replies and UDP-to-TCP fallback.
+The default demo runs an offline self-check. Use the matching compiler and
+run both normal and optimized native tests with `make verify`.
+
+## Nonblocking sessions
+
+`Session.start` sends one UDP query and owns its nonblocking socket.
+Register the borrowed `fd` for readability and call `poll` until a result
+arrives or the absolute deadline expires. Close the session on completion
+or cancellation. A truncated result requires a TCP lookup through
+`resolve`. Session creation can wait for socket connection readiness.
+Use `Flights` to share one session among multiple callers. The coordinator
+is single-owner and the application drives readiness and cancellation.
+
+## Cache and sharing statistics
+
+Use `Cache.lookup` and `NegativeCache.lookup` to count hits and misses.
+Their `stats` methods return cumulative counters. Existing `get` calls
+remain uncounted. Use `invalidate` with a name and query type to expire the
+matching entry. Refresh by calling `put` with a new validated result.
+
+`Flights.stats` counts joins to existing work and successful cancellations.
+Use `cancel` to release a subscription while incrementing the cancellation
+counter. Cancelling an owner publishes Closed to remaining waiters.
+
+## Runtime readiness
+
+The [blood_dns_runtime adapter](adapters/runtime/) registers an existing
+session with a `brt_events.Poller`. Pass the matching event and session
+to `Interest.receive`. Detach from the same poller before closing the
+session. The owner still enforces the deadline and drives cancellation.
+
+## Release checks
+
+Run `make qualify` to build and check the 1.0.0 artifacts. See the
+[compatibility and validation notes](docs/validation.md) for migration,
+optional test dependencies and known limits. The
+[core API snapshot](docs/api-1.0.txt) records the package grants and declarations.

@@ -1,0 +1,9 @@
+Package {
+ name: "blood_dns_runtime"
+ version: "1.0.0"
+ ffi: Ffi {}
+ deps: [
+  Dep { name: "blood_dns", source: .Path { path: "../../packages/dns" }, allow_ffi: true },
+  Dep { name: "brt_events", source: .Path { path: "../../../blood-runtime/packages/events" }, allow_ffi: true }
+ ]
+}

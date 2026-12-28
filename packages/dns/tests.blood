@@ -112,3 +112,21 @@ test "uncacheable refresh invalidates only the matching name and type" {
  assert cache.get(other,.A,103).is_some()
  assert cache.get(name,.Aaaa,103).is_some()
 }
+
+test "duplicate addresses retain minimum TTL and negative replies match question" {
+ let name = Name.parse(b"example.test")?
+ let other = Name.parse(b"other.test")?
+ let packet = [0u8;512]
+ let n = query(mut packet,42,name,.A)?
+ let size = add_a(mut packet,n)?
+ let first = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01"
+ for i in 0..first.len() { packet[size+i] = first[i] }
+ packet[size+8] = 0; packet[size+9] = 10
+ packet[7] = 2
+ let a = response(packet[0..size+first.len()],42,name,.A)?
+ assert a.len() == 1 && a.ttl == 10
+ packet[2] = 0x81; packet[3] = 0x83
+ match try response(packet[0..n],42,other,.A) { .Err(.Protocol) => (), _ => assert false }
+ match try response(packet[0..n],42,name,.Aaaa) { .Err(.Protocol) => (), _ => assert false }
+ match try response(packet[0..n],42,name,.A) { .Err(.Response { code: 3 }) => (), _ => assert false }
+}

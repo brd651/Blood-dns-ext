@@ -1,0 +1,20 @@
+namespace blood_dns_runtime
+
+/// Remove the registration before closing the session.
+pub struct Interest { priv registration: brt_events.Registration, priv fd: i32 }
+pub fn attach(mut poller: brt_events.Poller, session: blood_dns.Session) -> Interest
+ needs { brt_events.Native, std.Unsafe } fails { brt_events.Error } {
+ let fd = session.fd()
+ let registration = poller.add(fd,brt_events.READ)?
+ Interest { registration, fd }
+}
+pub fn Interest.receive(i: Interest, event: brt_events.Event, session: blood_dns.Session)
+ -> Option<blood_dns.Answers> needs { blood_dns.Linux, std.Unsafe } fails { blood_dns.Error } {
+ if session.fd() != i.fd { fail blood_dns.Error.Invalid }
+ if event.registration != i.registration { return .None }
+ session.poll()?
+}
+pub fn Interest.detach(i: Interest, mut poller: brt_events.Poller)
+ needs { brt_events.Native, std.Unsafe } fails { brt_events.Error } {
+ poller.remove(i.registration)?
+}

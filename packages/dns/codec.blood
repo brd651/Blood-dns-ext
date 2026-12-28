@@ -95,10 +95,16 @@ pub fn query(mut out: [u8], id: u16, name: Name, kind: QueryType) -> u64 fails {
 }
 @derive(Copy)
 pub enum Ip { V4 { addr: u32 }, V6 { hi: u64, lo: u64 } }
-pub struct Answers { priv addresses: Vec<Ip>, pub ttl: u32 }
+pub struct Answers { priv addresses: Vec<Ip>, pub ttl: u32, pub alias: Option<Name> }
 pub fn Answers.len(a: Answers) -> u64 { a.addresses.len() }
 pub fn Answers.get(a: Answers, index: u64) -> Option<Ip> {
  if index >= a.addresses.len() { .None } else { .Some(a.addresses[index]) }
+}
+priv fn same_ip(a: Ip, b: Ip) -> bool {
+ match a {
+  .V4 { addr } => b is .V4 { addr: other } && addr == other,
+  .V6 { hi, lo } => b is .V6 { hi: h, lo: l } && hi == h && lo == l,
+ }
 }
 priv struct Record { owner: Name, kind: u16, ttl: u32, ip: Option<Ip>, alias: Option<Name> }
 priv fn be64(data: [u8], p: u64) -> u64 {
@@ -112,11 +118,11 @@ pub fn response(data: [u8], id: u16, name: Name, kind: QueryType) -> Answers fai
  if u16be(data,0) != id || (data[2] & 0xf8) != 0x80 { fail Error.Protocol }
  if (data[2] & 2) != 0 { fail Error.Truncated }
  let code = data[3] & 15
- if code != 0 { fail Error.Response { code } }
  if u16be(data,4) != 1 { fail Error.Protocol }
  let (question,after) = decode_name(data,12)?
  if !question.same(name) || after > data.len() || data.len()-after < 4 { fail Error.Protocol }
  if u16be(data,after) != qcode(kind) || u16be(data,after+2) != 1 { fail Error.Protocol }
+ if code != 0 { fail Error.Response { code } }
  let count = u16be(data,6).to_u64()
  let total = count+u16be(data,8).to_u64()+u16be(data,10).to_u64()
  if total > MAX_RECORDS { fail Error.TooLarge }
@@ -159,7 +165,9 @@ pub fn response(data: [u8], id: u16, name: Name, kind: QueryType) -> Answers fai
    if !r.owner.same(current) { continue }
    if r.kind == qcode(kind) {
     if r.ip is .Some(ip) {
-     addresses.push(ip)
+     let duplicate = false
+     for existing in addresses { if same_ip(existing,ip) { duplicate = true; break } }
+     if !duplicate { addresses.push(ip) }
      if r.ttl < ttl { ttl = r.ttl }
     }
    } else if r.kind == 5 {
@@ -170,10 +178,10 @@ pub fn response(data: [u8], id: u16, name: Name, kind: QueryType) -> Answers fai
   }
   if addresses.len() != 0 {
    if alias.is_some() { fail Error.Protocol }
-   return Answers { addresses, ttl }
+   return Answers { addresses, ttl, alias: .None }
   }
   if alias is .Some(target) { current = target; continue }
-  return Answers { addresses, ttl: 0 }
+  return Answers { addresses, ttl: if current.same(name) { 0 } else { ttl }, alias: if current.same(name) { .None } else { .Some(current) } }
  }
  fail Error.Protocol
 }

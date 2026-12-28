@@ -1,0 +1,94 @@
+namespace blood_dns
+@derive(Copy)
+pub enum Negative { NameMissing, TypeMissing }
+priv struct NegativeEntry { name: Name, kind: QueryType, reason: Negative, expires: u64 }
+/// Insert only confirmed authoritative negatives with an SOA-derived lifetime.
+pub struct NegativeCache { priv entries: Vec<NegativeEntry>, priv capacity: u64, priv max_ttl: u32, priv hits: u64, priv misses: u64 }
+pub fn NegativeCache.new(capacity: u64, max_ttl: u32) -> NegativeCache fails { Error } {
+ if capacity == 0 || capacity > 1024 || max_ttl == 0 { fail Error.Invalid }
+ NegativeCache { entries: [], capacity, max_ttl, hits: 0, misses: 0 }
+}
+pub fn NegativeCache.put(mut c: NegativeCache, name: Name, kind: QueryType, reason: Negative, ttl: u32, now: u64) {
+ let lifetime = if ttl < c.max_ttl { ttl } else { c.max_ttl }
+ let expires = if now > std.u64.MAX-lifetime.to_u64() { std.u64.MAX } else { now+lifetime.to_u64() }
+ let entry = NegativeEntry { name, kind, reason, expires }
+ let victim = 0u64
+ for i in 0..c.entries.len() {
+  let e = c.entries[i]
+  if e.name.same(name) && qcode(e.kind) == qcode(kind) { c.entries[i] = entry; return }
+  if e.expires < c.entries[victim].expires { victim = i }
+ }
+ if c.entries.len() < c.capacity { c.entries.push(entry) } else { c.entries[victim] = entry }
+}
+pub fn NegativeCache.get(c: NegativeCache, name: Name, kind: QueryType, now: u64) -> Option<Negative> {
+ for e in c.entries {
+  if e.name.same(name) && qcode(e.kind) == qcode(kind) && now < e.expires { return .Some(e.reason) }
+ }
+ .None
+}
+
+priv fn within(name: Name, zone: Name) -> bool {
+ let b = name.wire()
+ let p = 0u64
+ while p < b.len() {
+  if std.bytes.eq(b[p..b.len()],zone.wire()) { return true }
+  let size = b[p].to_u64()
+  if size == 0 || size >= b.len()-p { return false }
+  p += size+1
+ }
+ false
+}
+/// Extract an authority SOA negative lifetime from a validated response.
+/// Only NXDOMAIN and empty NOERROR responses with an enclosing IN SOA qualify.
+pub fn negative_ttl(data: [u8], id: u16, name: Name, kind: QueryType) -> Option<(Negative,u32)> {
+ if data.len() < 12 || u16be(data,0) != id || (data[2] & 0xfa) != 0x80 || u16be(data,4) != 1 { return .None }
+ let code = data[3] & 15
+ if code != 0 && code != 3 { return .None }
+ let (question,next) = (try decode_name(data,12)).ok() ?? return .None
+ if !question.same(name) || next > data.len() || data.len()-next < 4 { return .None }
+ if u16be(data,next) != qcode(kind) || u16be(data,next+2) != 1 { return .None }
+ let answers = u16be(data,6).to_u64()
+ let authority = u16be(data,8).to_u64()
+ let additional = u16be(data,10).to_u64()
+ let total = answers+authority+additional
+ if total > MAX_RECORDS || answers != 0 { return .None }
+ let p = next+4
+ let found: Option<(Negative,u32)> = .None
+ for i in 0..total {
+  let (owner,after) = (try decode_name(data,p)).ok() ?? return .None
+  if after > data.len() || data.len()-after < 10 { return .None }
+  let typ = u16be(data,after)
+  let cls = u16be(data,after+2)
+  let ttl = u32be(data,after+4)
+  let size = u16be(data,after+8).to_u64()
+  p = after+10
+  if size > data.len()-p { return .None }
+  if i < authority && typ == 6 && cls == 1 && within(name,owner) {
+   let (_,a) = (try decode_name(data,p)).ok() ?? return .None
+   let (_,b) = (try decode_name(data,a)).ok() ?? return .None
+   if b > p+size || p+size-b != 20 { return .None }
+   let minimum = u32be(data,b+16)
+   let lifetime = if ttl < minimum { ttl } else { minimum }
+   found = .Some((if code == 3 { .NameMissing } else { .TypeMissing },lifetime))
+  }
+  p += size
+ }
+ found
+}
+
+pub fn NegativeCache.stats(c: NegativeCache) -> CacheStats { CacheStats { hits: c.hits, misses: c.misses } }
+pub fn NegativeCache.lookup(mut c: NegativeCache, name: Name, kind: QueryType, now: u64) -> Option<Negative> {
+ let result = c.get(name,kind,now)
+ if result.is_some() { c.hits = if c.hits == std.u64.MAX { c.hits } else { c.hits+1 } }
+ else { c.misses = if c.misses == std.u64.MAX { c.misses } else { c.misses+1 } }
+ result
+}
+pub fn NegativeCache.invalidate(mut c: NegativeCache, name: Name, kind: QueryType) -> bool {
+ for i in 0..c.entries.len() {
+  if c.entries[i].name.same(name) && qcode(c.entries[i].kind) == qcode(kind) {
+   c.entries[i].expires = 0
+   return true
+  }
+ }
+ false
+}
