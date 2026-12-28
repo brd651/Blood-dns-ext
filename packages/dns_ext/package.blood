@@ -1,0 +1,6 @@
+Package {
+ name: "blood_dns_ext"
+ version: "2.0.0"
+ test_caps: [.Random, .Scheduler]
+ ffi: Ffi { symbols: ["syscall", "calloc", "free", "__errno_location", "sendto", "recvfrom"] }
+}

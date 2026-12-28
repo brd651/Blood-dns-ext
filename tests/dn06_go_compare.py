@@ -89,9 +89,9 @@ def dns_name(text):
 
 def source(go, port):
     srv = go["srv"]
-    return f'''namespace blood_dns
+    return f'''namespace blood_dns_ext
 test "DN06 optional Go resolver comparison" {{
- provide {{ Linux, std.Unsafe }} {{
+ provide {{ std.sys.Random.Live, Linux, std.Unsafe }} {{
   let server = Server.V4 {{ ip: 0x7f000001, port: {port} }}
   let until = std.perf.now_ns()+5000000000
   let srv = discover(server,Name.parse(b"_svc._tcp.test")?,.Srv,until)?
@@ -133,7 +133,7 @@ def main():
     peer.thread.start()
     try:
         port = peer.sock.getsockname()[1]
-        with tempfile.TemporaryDirectory(prefix="blood-dns-go-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="blood-dns-ext-go-") as tmp:
             work = Path(tmp)
             client = work / "compare"
             subprocess.run([GO, "build", "-o", str(client), str(ROOT / "tests/dn06_go_peer.go")],
@@ -146,8 +146,8 @@ def main():
             for directory in ("packages", "examples"):
                 shutil.copytree(ROOT / directory, work / directory)
             package, = (work / "packages").iterdir()
-            (package / "go_comparison.blood").write_text(source(go, port))
-            subprocess.run([BLOOD, "test", "blood_dns", "--engine", "native", "--release",
+            (package / "go_comparison_tests.blood").write_text(source(go, port))
+            subprocess.run([BLOOD, "test", "blood_dns_ext", "--engine", "native", "--release",
                             "--guard=underflow"], cwd=work, check=True, timeout=180)
     finally:
         peer.close()

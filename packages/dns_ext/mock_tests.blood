@@ -1,0 +1,133 @@
+namespace blood_dns_ext
+
+// This server receives exactly one query on a loopback socket. Both the
+// server and client have deadlines, and the test always joins the thread.
+priv fn mock(move fd: i32) -> bool needs { Linux } {
+ let packet = [0u8;512]
+ let addr = [0u8;32]
+ let addr_size = [32u32]
+ let capacity = packet.len()
+ let n = Linux.recv_peer(fd,mut packet,capacity,0,mut addr,mut addr_size)
+ if n < 12 { return false }
+ let .Ok(size) = try add_a(mut packet,n.to_u64()) else { return false }
+ Linux.send_peer(fd,packet[0..size],size,0x4000,addr,addr_size[0]) == size.to_i64()
+}
+test "resolver receives a real local UDP reply" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe, std.sys.Threads.Live } {
+  let p = alloc(136)?
+  defer Linux.free(p)
+  let (_,size) = address(p,.V4 { ip: 0x7f000001, port: 0 })
+  let raw = Linux.call(41,2,0x80002,0,0,0,0)
+  if raw < 0 { fail os_error() }
+  let fd = raw.to_i32()
+  defer { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0) }
+  if Linux.call(49,fd.to_u64(),p,size.to_u64(),0,0,0) < 0 { fail os_error() }
+  std.ffi.MutPtr.from_raw<u32>(p+32).write(32)
+  if Linux.call(51,fd.to_u64(),p,p+32,0,0,0) < 0 { fail os_error() }
+  let port = ((std.ffi.Ptr.from_raw<u8>(p+2).read().to_u16()) << 8) |
+             std.ffi.Ptr.from_raw<u8>(p+3).read().to_u16()
+  // Bound the mock's blocking receive even if the client fails early.
+  std.ffi.MutPtr.from_raw<u64>(p).write(2)
+  std.ffi.MutPtr.from_raw<u64>(p+8).write(0)
+  if Linux.call(54,fd.to_u64(),1,20,p,16,0) < 0 { fail os_error() }
+  let name = Name.parse(b"example.com")?
+  let opts = std.sys.Thread.Options { name: .None, stack_bytes: .None }
+  match std.sys.Thread.spawn(move fd,opts,mock) {
+   .Err(_) => assert false,
+   .Ok(thread) => {
+    let result = try resolve(.V4 { ip: 0x7f000001, port },name,.A,std.perf.now_ns()+2000000000)
+    let served = std.sys.Thread.join(move thread)
+    assert served
+    match result {
+     .Ok(a) => assert a.len() == 1 && a.ttl == 60,
+     .Err(_) => assert false,
+    }
+   },
+  }
+ }
+}
+
+priv fn mock_read(fd: i32, mut data: [u8]) -> bool needs { Linux } {
+ let n = 0u64
+ let size = data.len()
+ while n < size {
+  let got = Linux.recvfrom(fd,mut data[n..size],size-n,0,0,0)
+  if got <= 0 { return false }
+  n += got.to_u64()
+ }
+ true
+}
+priv fn mock_send(fd: i32, data: [u8]) -> bool needs { Linux } {
+ let n = 0u64
+ while n < data.len() {
+  let sent = Linux.sendto(fd,data[n..data.len()],data.len()-n,0x4000,0,0)
+  if sent <= 0 { return false }
+  n += sent.to_u64()
+ }
+ true
+}
+// The sockets have receive timeouts installed by the test before spawning.
+priv fn truncated_mock(move sockets: (i32,i32)) -> bool needs { Linux } {
+ let (udp,tcp) = sockets
+ let packet = [0u8;512]
+ let addr = [0u8;32]
+ let addr_size = [32u32]
+ let n = Linux.recv_peer(udp,mut packet,512,0,mut addr,mut addr_size)
+ if n < 12 || n > 512 { return false }
+ // Send a truncated response with the same ID and question.
+ packet[2] = 0x83; packet[3] = 0x80
+ if Linux.send_peer(udp,packet[0..n.to_u64()],n.to_u64(),0x4000,addr,addr_size[0]) != n { return false }
+ let raw = Linux.call(43,tcp.to_u64(),0,0,0,0,0)
+ if raw < 0 { return false }
+ let stream = raw.to_i32()
+ defer { let _ = Linux.call(3,stream.to_u64(),0,0,0,0,0) }
+ let prefix = [0u8;2]
+ if !mock_read(stream,mut prefix) { return false }
+ let size = (prefix[0].to_u64() << 8) | prefix[1].to_u64()
+ if size < 12 || size > 496 { return false }
+ if !mock_read(stream,mut packet[0..size]) { return false }
+ let .Ok(total) = try add_a(mut packet,size) else { return false }
+ prefix[0] = (total >> 8).to_u8(); prefix[1] = total.to_u8()
+ mock_send(stream,prefix) && mock_send(stream,packet[0..total])
+}
+test "truncated UDP retries over framed TCP on the same loopback port" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe, std.sys.Threads.Live } {
+  let p = alloc(136)?
+  defer Linux.free(p)
+  let (_,size) = address(p,.V4 { ip: 0x7f000001, port: 0 })
+  let tcp_raw = Linux.call(41,2,0x80001,0,0,0,0)
+  if tcp_raw < 0 { fail os_error() }
+  let tcp = tcp_raw.to_i32()
+  defer { let _ = Linux.call(3,tcp.to_u64(),0,0,0,0,0) }
+  if Linux.call(49,tcp.to_u64(),p,size.to_u64(),0,0,0) < 0 { fail os_error() }
+  std.ffi.MutPtr.from_raw<u32>(p+32).write(32)
+  if Linux.call(51,tcp.to_u64(),p,p+32,0,0,0) < 0 { fail os_error() }
+  let port = (std.ffi.Ptr.from_raw<u8>(p+2).read().to_u16() << 8) |
+             std.ffi.Ptr.from_raw<u8>(p+3).read().to_u16()
+  let udp_raw = Linux.call(41,2,0x80002,0,0,0,0)
+  if udp_raw < 0 { fail os_error() }
+  let udp = udp_raw.to_i32()
+  defer { let _ = Linux.call(3,udp.to_u64(),0,0,0,0,0) }
+  if Linux.call(49,udp.to_u64(),p,size.to_u64(),0,0,0) < 0 ||
+     Linux.call(50,tcp.to_u64(),1,0,0,0,0) < 0 { fail os_error() }
+  // Bound both the datagram receive and the accept/stream receive.
+  std.ffi.MutPtr.from_raw<u64>(p+40).write(3)
+  std.ffi.MutPtr.from_raw<u64>(p+48).write(0)
+  if Linux.call(54,tcp.to_u64(),1,20,p+40,16,0) < 0 ||
+     Linux.call(54,udp.to_u64(),1,20,p+40,16,0) < 0 { fail os_error() }
+  let name = Name.parse(b"example.com")?
+  let opts = std.sys.Thread.Options { name: .None, stack_bytes: .None }
+  match std.sys.Thread.spawn(move (udp,tcp),opts,truncated_mock) {
+   .Err(_) => assert false,
+   .Ok(thread) => {
+    let result = try resolve(.V4 { ip: 0x7f000001, port },name,.A,std.perf.now_ns()+5000000000)
+    let served = std.sys.Thread.join(move thread)
+    assert served
+    match result {
+     .Ok(a) => assert a.len() == 1 && a.ttl == 60 && a.get(0) is .Some(.V4 { addr: 0x7f000001 }),
+     .Err(_) => assert false,
+    }
+   },
+  }
+ }
+}

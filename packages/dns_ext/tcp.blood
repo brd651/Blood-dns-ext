@@ -1,0 +1,37 @@
+namespace blood_dns_ext
+
+priv fn send_all(fd: i32, data: [u8], deadline: u64) needs { Linux, std.Unsafe } fails { Error } {
+ let sent = 0u64
+ while sent < data.len() {
+  ready(fd,4,deadline)?
+  let n = Linux.sendto(fd,data[sent..data.len()],data.len()-sent,0x4000,0,0)
+  if n == 0 { fail Error.Closed }
+  if n > 0 { sent += n.to_u64() }
+  else { let code = errno(); if code != 4 && code != 11 { fail Error.Os { code } } }
+ }
+}
+priv fn read_exact(fd: i32, mut data: [u8], deadline: u64) needs { Linux, std.Unsafe } fails { Error } {
+ let got = 0u64
+ let size = data.len()
+ while got < size {
+  ready(fd,1,deadline)?
+  let n = Linux.recvfrom(fd,mut data[got..size],size-got,0,0,0)
+  if n == 0 { fail Error.Closed }
+  if n > 0 { got += n.to_u64() }
+  else { let code = errno(); if code != 4 && code != 11 { fail Error.Os { code } } }
+ }
+}
+priv fn tcp_query(server: Server, req: [u8], mut reply: [u8], deadline: u64) -> u64
+ needs { Linux, std.Unsafe } fails { Error } {
+ let fd = open_socket(server,true,deadline)?
+ defer { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0) }
+ let prefix = [0u8;2]
+ std.bytes.store_u16_be_slice(mut prefix,0,req.len().to_u16())
+ send_all(fd,prefix,deadline)?
+ send_all(fd,req,deadline)?
+ read_exact(fd,mut prefix,deadline)?
+ let size = std.bytes.load_u16_be(prefix,0).to_u64()
+ if size > reply.len() || size < 12 { fail Error.TooLarge }
+ read_exact(fd,mut reply[0..size],deadline)?
+ size
+}

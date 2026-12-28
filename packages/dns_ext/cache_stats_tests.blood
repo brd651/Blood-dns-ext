@@ -1,0 +1,13 @@
+namespace blood_dns_ext
+
+test "negative expiry and hit counts follow generation and query type" {
+ let c = PolicyCache.new(2,10,1)?
+ let n = Name.parse(b"example.test")?
+ assert c.lookup_at(n,.A,1,0).is_none()
+ assert c.put_negative_at(n,.A,1,.TypeMissing,50,100000000000)
+ assert c.lookup_at(n,.A,1,109000000000) is .Some(.Negative { reason: .TypeMissing, .. })
+ assert c.lookup_at(n,.Aaaa,1,109000000000).is_none()
+ assert c.lookup_at(n,.A,1,110000000000).is_none()
+ assert c.lookup_at(n,.A,2,109000000000).is_none()
+ assert c.stats().hits == 1 && c.stats().misses == 3
+}

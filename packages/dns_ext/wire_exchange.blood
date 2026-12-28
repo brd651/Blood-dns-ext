@@ -1,0 +1,49 @@
+namespace blood_dns_ext
+
+priv fn random_id() -> u16 needs { std.sys.Random } fails { Error } {
+ let bytes = std.sys.Random.bytes(2) catch { e => fail Error.Os { code: e.code } }
+ if bytes.len() != 2 { fail Error.Protocol }
+ std.bytes.load_u16_be(bytes.view_of(),0)
+}
+
+// The UDP reply and any TCP retry share one absolute deadline and question.
+priv struct WireReply { priv bytes: [u8;16384], priv len: u64, priv received_ns: u64 }
+priv fn wire_exchange(server: Server, name: Name, code: u16, profile: Option<EdnsProfile>, deadline: u64) -> WireReply
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let id = random_id()?
+ let request = [0u8;523]
+ let base = query(mut request,id,name,.A)?
+ std.bytes.store_u16_be_slice(mut request,base-4,code)
+ let size = base
+ let udp_limit = 16384u64
+ if profile is .Some(edns) {
+  append_opt(mut request,base,edns)
+  size += 11
+  udp_limit = edns.udp_payload.to_u64()
+ }
+ let fd = open_socket(server,false,deadline)?
+ defer { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0) }
+ ready(fd,4,deadline)?
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let sent = Linux.sendto(fd,request[0..size],size,0x4000,0,0)
+ if sent < 0 { fail os_error() }
+ if sent.to_u64() != size { fail Error.Protocol }
+ let reply = [0u8;16384]
+ loop {
+  ready(fd,1,deadline)?
+  let n = Linux.recvfrom(fd,mut reply,16384,0x20,0,0)
+  if n < 0 { if would_block() { continue }; fail os_error() }
+  let count = n.to_u64()
+  let available = if count > 16384 { 16384u64 } else { count }
+  if !match_question_code(reply[0..available],id,name,code) { continue }
+  let length = count
+  if count > udp_limit || (reply[2] & 2) != 0 {
+   length = tcp_query(server,request[0..size],mut reply,deadline)?
+   if !match_question_code(reply[0..length],id,name,code) { fail Error.Protocol }
+  }
+  if profile.is_some() && !validate_edns(reply[0..length]) { fail Error.Protocol }
+  return WireReply { bytes: reply, len: length, received_ns: std.perf.now_ns() }
+ }
+ WireReply { bytes: [0u8;16384], len: 0, received_ns: 0 }
+}

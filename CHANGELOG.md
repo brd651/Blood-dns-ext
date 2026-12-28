@@ -1,5 +1,13 @@
 # Blood-dns
 
+## 2.0.0
+
+Breaking: use `blood_dns_ext` from `packages/dns_ext` and the renamed optional adapters. The project directory is `blood-dns-ext`.
+
+Use `PolicyCache` with monotonic nanoseconds and an explicit generation. Replace the positive and negative caches and second-based methods with `get_at`, `lookup_at`, `put_positive_at` and `put_negative_at`. Wire lookups require `std.sys.Random`. Address parsing follows the standard library and rejects ambiguous leading-zero IPv4 octets.
+
+See [feature contracts and migration](docs/features.md) for the new boundaries.
+
 ## 1.3.0
 
 Normalize TTLs, expire results from receipt, reject mismatched questions

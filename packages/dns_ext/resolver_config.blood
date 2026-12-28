@@ -1,0 +1,45 @@
+namespace blood_dns_ext
+
+priv fn space(c: u8) -> bool { c == 32 || c == 9 || c == 13 }
+priv fn token(b: [u8], cursor: u64) -> (u64,u64) {
+ let p = cursor
+ while p < b.len() && space(b[p]) { p += 1 }
+ let start = p
+ while p < b.len() && !space(b[p]) && b[p] != 35 && b[p] != 10 { p += 1 }
+ (start,p)
+}
+/// Bounded resolv.conf subset. Nameservers are numeric IP addresses.
+/// Search and options are reported as unsupported instead of silently applied.
+pub struct Config { priv servers: Vec<Server>, pub unsupported: u64 }
+pub fn Config.parse(data: [u8]) -> Config fails { Error } {
+ if data.len() > 65536 { fail Error.TooLarge }
+ let servers: Vec<Server> = []
+ let unsupported = 0u64
+ let p = 0u64
+ while p < data.len() {
+  let end = p
+  while end < data.len() && data[end] != 10 { end += 1 }
+  let line = data[p..end]
+  let (a,b) = token(line,0)
+  if a < b {
+   if std.bytes.eq(line[a..b],b"nameserver") {
+    let (c,d) = token(line,b)
+
+    if servers.len() >= 8 { fail Error.TooLarge }
+    if ipv4(line[c..d]) is .Some(ip) { servers.push(.V4 { ip, port: 53 }) }
+    else if ipv6(line[c..d]) is .Some(.V6 { hi, lo }) { servers.push(.V6 { hi, lo, port: 53, scope: 0 }) }
+    else { fail Error.Invalid }
+   } else { unsupported += 1 }
+  }
+  if end == data.len() { break }
+  p = end+1
+ }
+ if servers.len() == 0 { fail Error.Invalid }
+ Config { servers, unsupported }
+}
+pub fn Config.resolver(c: Config, attempts: u32, slice_ns: u64) -> Resolver fails { Error } {
+ let list: Vec<Server> = []
+ for server in c.servers { list.push(server) }
+ if attempts == 0 || attempts > 4 || slice_ns == 0 { fail Error.Invalid }
+ Resolver { servers: list, attempts, slice_ns, queries: 0, retries: 0, failures: 0 }
+}

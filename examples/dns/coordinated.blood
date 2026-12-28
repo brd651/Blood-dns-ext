@@ -1,11 +1,11 @@
-namespace dns_demo
+namespace dns_ext_demo
 
 /// Controlled local consumer. The caller supplies a loopback DNS server port.
-pub fn resolve_local(port: u16, name: [u8], deadline: u64) -> blood_dns.ResolvedHost
- needs { blood_dns.Linux, std.Unsafe } fails { blood_dns.Error } {
- let server = blood_dns.Server.V4 { ip: 0x7f000001, port }
+pub fn resolve_local(port: u16, name: [u8], deadline: u64) -> blood_dns_ext.ResolvedHost
+ needs { blood_dns_ext.Linux, std.Unsafe, std.sys.Random } fails { blood_dns_ext.Error } {
+ let server = blood_dns_ext.Server.V4 { ip: 0x7f000001, port }
  let servers = [server]
- let resolver = blood_dns.Resolver.new(servers,1,1000000000)?
- let host = blood_dns.Name.parse(name)?
+ let resolver = blood_dns_ext.Resolver.new(servers,1,1000000000)?
+ let host = blood_dns_ext.Name.parse(name)?
  resolver.resolve_host(host,deadline,1)
 }

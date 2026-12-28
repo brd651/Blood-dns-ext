@@ -1,0 +1,31 @@
+namespace blood_dns_ext
+
+/// Resolve using a connected UDP socket. Truncated replies retry over TCP.
+/// deadline is an absolute std.perf.now_ns() value.
+pub fn resolve(server: Server, name: Name, kind: QueryType, deadline: u64) -> Answers
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ answer_of(move resolve_classified(server,name,kind,deadline)?)?
+}
+priv fn answer_of(move result: ClassifiedAnswer) -> Answers fails { Error } {
+ if result.error is .Some(error) { fail error }
+ let .Some(answers) = move result.answers else { fail Error.Protocol }
+ answers
+}
+
+/// Preserve validated authority SOA metadata alongside the wire outcome.
+pub struct ClassifiedAnswer {
+ pub answers: Option<Answers>, pub error: Option<Error>, pub negative: Option<(Negative,u32)>,
+ pub proof: Option<NegativeProof>,
+}
+pub fn resolve_classified(server: Server, name: Name, kind: QueryType, deadline: u64) -> ClassifiedAnswer
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ let reply = wire_exchange(server,name,qcode(kind),.None,deadline)?
+ let bytes = reply.bytes[0..reply.len]
+ let id = std.bytes.load_u16_be(bytes,0)
+ let proof = negative_proof(bytes,id,name,kind)
+ let negative = direct_negative(proof,name)
+ match try response(bytes,id,name,kind) {
+  .Ok(a) => ClassifiedAnswer { answers: .Some(a), error: .None, negative, proof },
+  .Err(e) => ClassifiedAnswer { answers: .None, error: .Some(e), negative, proof },
+ }
+}

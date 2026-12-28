@@ -1,7 +1,7 @@
 Package {
- name: "dns_demo"
- version: "1.3.0"
- entry: "dns_demo.main"
+ name: "dns_ext_demo"
+ version: "2.0.0"
+ entry: "dns_ext_demo.main"
  ffi: Ffi {}
- deps: [Dep { name: "blood_dns", source: .Path { path: "../../packages/dns" }, allow_ffi: true }]
+ deps: [Dep { name: "blood_dns_ext", source: .Path { path: "../../packages/dns_ext" }, allow_ffi: true }]
 }

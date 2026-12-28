@@ -1,0 +1,80 @@
+namespace blood_dns_ext
+
+/// A cache and configuration snapshot share one generation.
+pub struct CachedResolver { priv snapshot: ConfigSnapshot, priv cache: PolicyCache }
+pub fn CachedResolver.new(snapshot: ConfigSnapshot, capacity: u64, max_ttl: u32) -> CachedResolver fails { Error } {
+ let cache = PolicyCache.new(capacity,max_ttl,snapshot.generation)?
+ CachedResolver { snapshot: snapshot.clone(), cache }
+}
+priv fn cached_family(mut c: CachedResolver, name: Name, kind: QueryType, deadline: u64) -> FamilyResult
+ needs { Linux, std.Unsafe, std.sys.Random } {
+ let now = std.perf.now_ns()
+ let generation = c.snapshot.generation
+ if c.cache.lookup_at(name,kind,generation,now) is .Some(hit) {
+  match hit {
+   .Positive { answers, expires_at_ns } => return .Found { answers, expires_at_ns },
+   .Negative { reason: .NameMissing, .. } => return .Failed { error: Error.Response { code: 3 } },
+   .Negative { reason: .TypeMissing, .. } => return .Found { answers: Answers { addresses: [], ttl: 0, alias: .None }, expires_at_ns: now },
+  }
+ }
+ if now >= deadline { return .Failed { error: .Timeout } }
+ if c.cache.failure(name,kind,generation,now) is .Some(error) { return .Failed { error } }
+ let current = name
+ let seen: Vec<Name> = []
+ let ttl = 0xffffffffu32
+ let until = std.u64.MAX
+ for _ in 0..16 {
+  for previous in seen { if previous.same(current) { return .Failed { error: .Protocol } } }
+  seen.push(current)
+  let outcome = try c.snapshot.resolver.classified(current,kind,deadline)
+  match move outcome {
+   .Err(e) => {
+    if std.perf.now_ns() < deadline { let _ = c.cache.backoff(name,kind,generation,e,std.perf.now_ns()) }
+    return .Failed { error: e }
+   },
+   .Ok(result) => {
+    let now = std.perf.now_ns()
+    if result.proof is .Some(proof) {
+     let _ = c.cache.put_negative_at(proof.terminal,kind,generation,proof.reason,proof.ttl,now)
+    }
+    if result.error is .Some(error) {
+     let _ = c.cache.backoff(name,kind,generation,error,now)
+     return .Failed { error }
+    }
+    let .Some(a) = result.answers else { return .Failed { error: .Protocol } }
+    if a.ttl < ttl { ttl = a.ttl }
+    let received_until = expiry(now,a.ttl)
+    if received_until < until { until = received_until }
+    if a.len() > 0 {
+     let answer = Answers { addresses: a.addresses, ttl, alias: .None }
+     let _ = c.cache.put_positive_at(name,kind,generation,answer,until,now)
+     return .Found { answers: answer, expires_at_ns: until }
+    }
+    if a.alias is .Some(next) { current = next; continue }
+    return .Found { answers: a, expires_at_ns: now }
+   },
+  }
+ }
+ .Failed { error: .Protocol }
+}
+pub fn CachedResolver.resolve_host(mut c: CachedResolver, name: Name, deadline: u64) -> ResolvedHost
+ needs { Linux, std.Unsafe, std.sys.Random } {
+ // Hosts entries take precedence and are intentionally not cached.
+ if hosts_lookup(c.snapshot.hosts[0..c.snapshot.hosts_len],name).is_some() {
+  return c.snapshot.resolve_host(name,deadline)
+ }
+ let ipv4 = cached_family(mut c,name,.A,deadline)
+ let ipv6 = cached_family(mut c,name,.Aaaa,deadline)
+ let now = std.perf.now_ns()
+ let a = match ipv4 { .Found { answers, expires_at_ns } => if answers.len() > 0 { expires_at_ns } else { std.u64.MAX }, .Failed { .. } => std.u64.MAX }
+ let b = match ipv6 { .Found { answers, expires_at_ns } => if answers.len() > 0 { expires_at_ns } else { std.u64.MAX }, .Failed { .. } => std.u64.MAX }
+ let until = if a < b { a } else { b }
+ ResolvedHost { ipv4, ipv6, expires_at_ns: if until == std.u64.MAX { now } else { until },
+  config_generation: c.snapshot.generation }
+}
+pub fn CachedResolver.replace(mut c: CachedResolver, snapshot: ConfigSnapshot, capacity: u64, max_ttl: u32)
+ fails { Error } {
+ let cache = PolicyCache.new(capacity,max_ttl,snapshot.generation)?
+ c.snapshot = snapshot.clone()
+ c.cache = cache
+}

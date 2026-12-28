@@ -1,0 +1,78 @@
+namespace blood_dns_ext
+
+@derive(Copy)
+pub enum Negative { NameMissing, TypeMissing }
+priv fn within(name: Name, zone: Name) -> bool {
+ let b = name.wire()
+ let p = 0u64
+ while p < b.len() {
+  if std.bytes.eq(b[p..b.len()],zone.wire()) { return true }
+  let size = b[p].to_u64()
+  if size == 0 || size >= b.len()-p { return false }
+  p += size+1
+ }
+ false
+}
+/// Extract an authority SOA negative lifetime from a validated response.
+/// Only NXDOMAIN and empty NOERROR responses with an enclosing IN SOA qualify.
+pub fn negative_ttl(data: [u8], id: u16, name: Name, kind: QueryType) -> Option<(Negative,u32)> {
+ direct_negative(negative_proof(data,id,name,kind),name)
+}
+priv fn direct_negative(result: Option<NegativeProof>, name: Name) -> Option<(Negative,u32)> {
+ if result is .Some(proof) {
+  if proof.terminal.same(name) { return .Some((proof.reason,proof.ttl)) }
+ }
+ .None
+}
+pub struct NegativeProof { pub terminal: Name, pub reason: Negative, pub ttl: u32 }
+/// Follow only unambiguous answer-section CNAMEs before selecting an authority.
+pub fn negative_proof(data: [u8], id: u16, name: Name, kind: QueryType) -> Option<NegativeProof> {
+ if data.len() < 12 || std.bytes.load_u16_be(data,0) != id || (data[2] & 0xfa) != 0x80 || std.bytes.load_u16_be(data,4) != 1 { return .None }
+ let code = data[3] & 15
+ if code != 0 && code != 3 { return .None }
+ let (question,next) = (try decode_name(data,12)).ok() ?? return .None
+ if !question.same(name) || next > data.len() || data.len()-next < 4 { return .None }
+ if std.bytes.load_u16_be(data,next) != qcode(kind) || std.bytes.load_u16_be(data,next+2) != 1 { return .None }
+ let answers = std.bytes.load_u16_be(data,6).to_u64()
+ let authority = std.bytes.load_u16_be(data,8).to_u64()
+ let additional = std.bytes.load_u16_be(data,10).to_u64()
+ let total = answers+authority+additional
+ if total > MAX_RECORDS || answers > 16 { return .None }
+ let terminal = name
+ let start = next+4
+ let p = start
+ for _ in 0..answers {
+  let (owner,after) = (try decode_name(data,p)).ok() ?? return .None
+  if !owner.same(terminal) || after > data.len() || data.len()-after < 10 { return .None }
+  let size = std.bytes.load_u16_be(data,after+8).to_u64()
+  if std.bytes.load_u16_be(data,after) != 5 || std.bytes.load_u16_be(data,after+2) != 1 { return .None }
+  p = after+10
+  if size > data.len()-p { return .None }
+  let (target,end) = (try decode_name(data,p)).ok() ?? return .None
+  if end != p+size || target.same(terminal) { return .None }
+  terminal = target
+  p += size
+ }
+ let found: Option<NegativeProof> = .None
+ for i in 0..authority+additional {
+  let (owner,after) = (try decode_name(data,p)).ok() ?? return .None
+  if after > data.len() || data.len()-after < 10 { return .None }
+  let typ = std.bytes.load_u16_be(data,after)
+  let cls = std.bytes.load_u16_be(data,after+2)
+  let ttl = ttl_value(std.bytes.load_u32_be(data,after+4))
+  let size = std.bytes.load_u16_be(data,after+8).to_u64()
+  p = after+10
+  if size > data.len()-p { return .None }
+  if i < authority && typ == 6 && cls == 1 && within(terminal,owner) {
+   if found.is_some() { return .None }
+   let (_,a) = (try decode_name(data,p)).ok() ?? return .None
+   let (_,b) = (try decode_name(data,a)).ok() ?? return .None
+   if b > p+size || p+size-b != 20 { return .None }
+   let minimum = std.bytes.load_u32_be(data,b+16)
+   let lifetime = if ttl < minimum { ttl } else { minimum }
+   found = .Some(NegativeProof { terminal, reason: if code == 3 { .NameMissing } else { .TypeMissing }, ttl: lifetime })
+  }
+  p += size
+ }
+ found
+}

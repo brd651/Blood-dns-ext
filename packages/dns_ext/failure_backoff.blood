@@ -1,0 +1,31 @@
+namespace blood_dns_ext
+
+priv struct FailureEntry { priv name: Name, priv kind: QueryType, priv error: Error, priv until: u64 }
+/// Temporary failures use monotonic nanoseconds and a bounded one-second backoff.
+/// These entries never represent authoritative negative answers.
+pub fn PolicyCache.failure(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, now: u64) -> Option<Error> {
+ if generation != c.generation { return .None }
+ for e in c.failures {
+  if e.name.same(name) && qcode(e.kind) == qcode(kind) && now < e.until { return .Some(e.error) }
+ }
+ .None
+}
+pub fn PolicyCache.backoff(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, error: Error, now: u64) -> bool {
+ if generation != c.generation { return false }
+ let temporary = match error {
+  .Timeout => true, .Os { .. } => true,
+  .Response { code } => code == 2 || code == 5,
+  _ => false,
+ }
+ if !temporary { return false }
+ let until = if std.u64.MAX-now < 1000000000 { std.u64.MAX } else { now+1000000000 }
+ let entry = FailureEntry { name, kind, error: error.clone(), until }
+ let victim = 0u64
+ for i in 0..c.failures.len() {
+  let e = c.failures[i]
+  if e.name.same(name) && qcode(e.kind) == qcode(kind) { c.failures[i] = entry; return true }
+  if e.until < c.failures[victim].until { victim = i }
+ }
+ if c.failures.len() < c.capacity { c.failures.push(entry) } else { c.failures[victim] = entry }
+ true
+}

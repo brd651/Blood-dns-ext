@@ -1,0 +1,65 @@
+namespace blood_dns_ext
+
+priv fn add_a(mut packet: [u8], n: u64) -> u64 fails { Error } {
+ let tail = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01"
+ if n > packet.len() || tail.len() > packet.len()-n { fail Error.NoSpace }
+ packet[2] = 0x81; packet[3] = 0x80; packet[6] = 0; packet[7] = 1
+ for i in 0..tail.len() { packet[n+i] = tail[i] }
+ n+tail.len()
+}
+
+test "query names compression response and TTL cache" {
+ let name = Name.parse(b"Example.COM.")?
+ let lower_name = Name.parse(b"example.com")?
+ assert name.same(lower_name)
+ assert (try Name.parse(b"a..b")).is_err()
+ assert (try Name.parse(b"bad label")).is_err()
+ let packet = [0u8;512]
+ let n = query(mut packet,0x1234,name,.A)?
+ let size = add_a(mut packet,n)?
+ let answers = response(packet[0..size],0x1234,name,.A)?
+ assert answers.len() == 1 && answers.ttl == 60
+ assert answers.get(0) is .Some(.V4 { addr: 0x7f000001 })
+ assert (try response(packet[0..size],0x1235,name,.A)).is_err()
+ assert (try response(packet[0..size],0x1234,name,.Aaaa)).is_err()
+ let cache = PolicyCache.new(2,30,1)?
+ let _ = cache.put_positive_at(name,.A,1,answers,expiry(100000000000,answers.ttl),100000000000)
+ let hit = cache.get_at(lower_name,.A,1,110000000000)
+ assert hit is .Some(_)
+ assert hit is .Some(.Positive { .. })
+ if hit is .Some(.Positive { answers, .. }) { assert answers.ttl == 20 && answers.len() == 1 }
+ assert cache.get_at(name,.A,1,130000000000).is_none()
+ assert cache.get_at(name,.Aaaa,1,110000000000).is_none()
+}
+
+test "truncated replies and malformed records are explicit" {
+ let name = Name.parse(b"example")?
+ let packet = [0u8;512]
+ let n = query(mut packet,9,name,.A)?
+ let size = add_a(mut packet,n)?
+ assert (try response(packet[0..size-1],9,name,.A)).is_err()
+ packet[2] = 0x83
+ match try response(packet[0..size],9,name,.A) { .Err(.Truncated) => (), _ => assert false }
+ packet[2] = 0x81
+ packet[n] = 0xc0; packet[n+1] = (n & 255).to_u8()
+ assert (try response(packet[0..size],9,name,.A)).is_err()
+}
+
+
+test "duplicate addresses retain minimum TTL and negative replies match question" {
+ let name = Name.parse(b"example.test")?
+ let other = Name.parse(b"other.test")?
+ let packet = [0u8;512]
+ let n = query(mut packet,42,name,.A)?
+ let size = add_a(mut packet,n)?
+ let first = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01"
+ for i in 0..first.len() { packet[size+i] = first[i] }
+ packet[size+8] = 0; packet[size+9] = 10
+ packet[7] = 2
+ let a = response(packet[0..size+first.len()],42,name,.A)?
+ assert a.len() == 1 && a.ttl == 10
+ packet[2] = 0x81; packet[3] = 0x83
+ match try response(packet[0..n],42,other,.A) { .Err(.Protocol) => (), _ => assert false }
+ match try response(packet[0..n],42,name,.Aaaa) { .Err(.Protocol) => (), _ => assert false }
+ match try response(packet[0..n],42,name,.A) { .Err(.Response { code: 3 }) => (), _ => assert false }
+}

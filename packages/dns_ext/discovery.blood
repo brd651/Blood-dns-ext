@@ -1,0 +1,106 @@
+namespace blood_dns_ext
+
+@derive(Copy)
+pub enum DiscoveryType { Srv, Txt, Ptr, Mx, Ns, Cname }
+priv fn discovery_code(kind: DiscoveryType) -> u16 {
+ match kind { .Srv => 33, .Txt => 16, .Ptr => 12, .Mx => 15, .Ns => 2, .Cname => 5 }
+}
+pub enum DiscoveryRecord {
+ Srv { priority: u16, weight: u16, port: u16, target: Name },
+ Txt { strings: Vec<Vec<u8>> },
+ Ptr { target: Name }, Mx { preference: u16, target: Name },
+ Ns { target: Name }, Cname { target: Name },
+}
+pub struct DiscoveryAnswers { pub records: Vec<DiscoveryRecord>, pub expires_at_ns: u64, pub alias: Option<Name> }
+priv struct DiscoveryRow { priv owner: Name, priv ttl: u32, priv record: DiscoveryRecord }
+priv fn discovery_parse(data: [u8], id: u16, name: Name, kind: DiscoveryType, received: u64)
+ -> DiscoveryAnswers fails { Error } {
+ if !match_question_code(data,id,name,discovery_code(kind)) { fail Error.Protocol }
+ if (data[2] & 2) != 0 { fail Error.Truncated }
+ let code = data[3] & 15
+ if code != 0 { fail Error.Response { code } }
+ let (_,after) = decode_name(data,12)?
+ let count = std.bytes.load_u16_be(data,6).to_u64()
+ let total = count+std.bytes.load_u16_be(data,8).to_u64()+std.bytes.load_u16_be(data,10).to_u64()
+ if total > MAX_RECORDS { fail Error.TooLarge }
+ let rows: Vec<DiscoveryRow> = []
+ let aliases: Vec<(Name,Name,u32)> = []
+ let p = after+4
+ for i in 0..total {
+  let (owner,next) = decode_name(data,p)?
+  if next > data.len() || data.len()-next < 10 { fail Error.Incomplete }
+  let typ = std.bytes.load_u16_be(data,next)
+  let cls = std.bytes.load_u16_be(data,next+2)
+  let ttl = ttl_value(std.bytes.load_u32_be(data,next+4))
+  let size = std.bytes.load_u16_be(data,next+8).to_u64()
+  p = next+10
+  if size > data.len()-p { fail Error.Incomplete }
+  if i < count && cls == 1 && typ == 5 && discovery_code(kind) != 5 {
+   let (target,end) = decode_name(data,p)?
+   if end != p+size { fail Error.Protocol }
+   aliases.push((owner,target,ttl))
+  }
+  if i < count && cls == 1 && typ == discovery_code(kind) {
+   let record: Option<DiscoveryRecord> = .None
+   if typ == 16 {
+    let strings: Vec<Vec<u8>> = []
+    let pos = p
+    while pos < p+size {
+     let len = data[pos].to_u64(); pos += 1
+     if len > p+size-pos { fail Error.Protocol }
+     let bytes: Vec<u8> = []
+     for j in 0..len { bytes.push(data[pos+j]) }
+     strings.push(bytes); pos += len
+    }
+    record = .Some(.Txt { strings })
+   } else if typ == 33 {
+    if size < 7 { fail Error.Protocol }
+    let (target,end) = decode_name(data,p+6)?
+    if end != p+size { fail Error.Protocol }
+    record = .Some(.Srv { priority: std.bytes.load_u16_be(data,p), weight: std.bytes.load_u16_be(data,p+2), port: std.bytes.load_u16_be(data,p+4), target })
+   } else if typ == 15 {
+    if size < 3 { fail Error.Protocol }
+    let (target,end) = decode_name(data,p+2)?
+    if end != p+size { fail Error.Protocol }
+    record = .Some(.Mx { preference: std.bytes.load_u16_be(data,p), target })
+   } else {
+    let (target,end) = decode_name(data,p)?
+    if end != p+size { fail Error.Protocol }
+    record = .Some(match kind { .Ptr => .Ptr { target }, .Ns => .Ns { target }, _ => .Cname { target } })
+   }
+   if record is .Some(r) { rows.push(DiscoveryRow { owner, ttl, record: r }) }
+  }
+  p += size
+ }
+ let current = name
+ let ttl = 0xffffffffu32
+ for _ in 0..16 {
+  let records: Vec<DiscoveryRecord> = []
+  for row in rows {
+   if row.owner.same(current) {
+    records.push(row.record.clone())
+    if row.ttl < ttl { ttl = row.ttl }
+   }
+  }
+  let alias: Option<Name> = .None
+  for (owner,target,life) in aliases {
+   if owner.same(current) {
+    if alias.is_some() { fail Error.Protocol }
+    alias = .Some(target)
+    if life < ttl { ttl = life }
+   }
+  }
+  if records.len() > 0 {
+   if alias.is_some() { fail Error.Protocol }
+   return DiscoveryAnswers { records, expires_at_ns: expiry(received,ttl), alias: .None }
+  }
+  if alias is .Some(target) {
+   if target.same(current) { fail Error.Protocol }
+   current = target
+   continue
+  }
+  return DiscoveryAnswers { records, expires_at_ns: if ttl == 0xffffffffu32 { received } else { expiry(received,ttl) },
+   alias: if current.same(name) { .None } else { .Some(current) } }
+ }
+ fail Error.Protocol
+}

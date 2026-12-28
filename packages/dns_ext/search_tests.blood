@@ -1,0 +1,13 @@
+namespace blood_dns_ext
+
+test "search expansion respects ndots and absolute names" {
+ let search = Config.search(b"search example.test local.test\noptions ndots:2\n")?
+ let names = search.candidates(b"host")?
+ let expected = Name.parse(b"host.example.test")?
+ assert names.len() == 3 && names[0].same(expected)
+ let absolute = search.candidates(b"host.")?
+ assert absolute.len() == 1
+ let dotted = search.candidates(b"a.b.c")?
+ assert dotted[0].same(Name.parse(b"a.b.c")?)
+ assert (try Config.search(b"options ndots:99")).is_err()
+}

@@ -1,0 +1,24 @@
+namespace blood_dns_ext
+
+/// Resolve discovery records, retaining the shortest expiry along the alias chain.
+pub fn discover(server: Server, name: Name, kind: DiscoveryType, deadline: u64) -> DiscoveryAnswers
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ discover_profile(server,name,kind,.None,deadline)?
+}
+
+priv fn discover_profile(server: Server, name: Name, kind: DiscoveryType, profile: Option<EdnsProfile>,
+ deadline: u64) -> DiscoveryAnswers needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ let current = name
+ let seen: Vec<Name> = []
+ let until = std.u64.MAX
+ for _ in 0..16 {
+  for prior in seen { if prior.same(current) { fail Error.Protocol } }
+  seen.push(current)
+  let reply = wire_exchange(server,current,discovery_code(kind),profile,deadline)?
+  let result = discovery_parse(reply.bytes[0..reply.len],std.bytes.load_u16_be(reply.bytes,0),current,kind,reply.received_ns)?
+  if result.expires_at_ns < until { until = result.expires_at_ns }
+  if result.alias is .Some(next) { current = next; continue }
+  return DiscoveryAnswers { records: result.records, expires_at_ns: until, alias: .None }
+ }
+ fail Error.Protocol
+}

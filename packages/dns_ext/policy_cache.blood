@@ -1,0 +1,85 @@
+namespace blood_dns_ext
+
+/// One cache per configuration generation. Time arguments use monotonic nanoseconds.
+pub struct PolicyCache {
+ priv hits: u64, priv misses: u64, priv generation: u64,
+ priv failures: Vec<FailureEntry>, priv capacity: u64,
+ priv timed: Vec<TimedEntry>, priv max_ttl: u32,
+ priv retired_through: Option<u64>,
+}
+priv struct TimedEntry {
+ priv name: Name, priv kind: QueryType, priv answer: Option<Answers>, priv negative: Option<Negative>, priv until: u64, priv received: u64,
+ priv all: bool,
+}
+pub enum TimedHit {
+ Positive { answers: Answers, expires_at_ns: u64 },
+ Negative { reason: Negative, expires_at_ns: u64 },
+}
+pub fn PolicyCache.new(capacity: u64, max_ttl: u32, generation: u64) -> PolicyCache fails { Error } {
+ if generation == 0 || capacity == 0 || capacity > 1024 || max_ttl == 0 { fail Error.Invalid }
+ PolicyCache { hits: 0, misses: 0,
+  generation, failures: [], capacity, timed: [], max_ttl, retired_through: .None }
+}
+pub fn PolicyCache.get_at(c: PolicyCache, name: Name, kind: QueryType, generation: u64, now_ns: u64) -> Option<TimedHit> {
+ if generation != c.generation { return .None }
+ for e in c.timed {
+  if !e.name.same(name) || now_ns >= e.until { continue }
+  if !e.all && qcode(e.kind) != qcode(kind) { continue }
+  if e.answer is .Some(a) {
+   let answers = a.clone()
+   answers.ttl = ((e.until-now_ns)/1000000000).to_u32()
+   return .Some(.Positive { answers, expires_at_ns: e.until })
+  }
+  if e.negative is .Some(reason) { return .Some(.Negative { reason, expires_at_ns: e.until }) }
+ }
+ .None
+}
+priv fn timed_insert(mut c: PolicyCache, name: Name, kind: QueryType, answer: Option<Answers>,
+ negative: Option<Negative>, expires_ns: u64, received_ns: u64) -> bool {
+ let all = if negative is .Some(.NameMissing) { true } else { false }
+ if c.retired_through is .Some(floor) { if received_ns <= floor { return false } }
+ let free: Option<u64> = .None
+ let victim = 0u64
+ for i in 0..c.timed.len() {
+  let e = c.timed[i]
+  let prior_all = e.all
+  if e.name.same(name) && (all || prior_all || qcode(e.kind) == qcode(kind)) && e.received > received_ns { return false }
+ }
+ for i in 0..c.timed.len() {
+  let e = c.timed[i]
+  let prior_all = e.all
+  if e.name.same(name) && (all || prior_all || qcode(e.kind) == qcode(kind)) { c.timed[i].until = 0 }
+  if c.timed[i].until == 0 && free.is_none() { free = .Some(i) }
+  if c.timed[i].until < c.timed[victim].until { victim = i }
+ }
+ let cacheable = expires_ns > received_ns
+ let cap = expiry(received_ns,c.max_ttl)
+ // Retain a scoped tombstone even for zero TTL, so a delayed older
+ // publication cannot resurrect the superseded result.
+ let until = if !cacheable { cap } else if expires_ns < cap { expires_ns } else { cap }
+ let entry = TimedEntry { name, kind, answer: if cacheable { answer.clone() } else { .None },
+  negative: if cacheable { negative } else { .None }, until, received: received_ns, all }
+ if free is .Some(i) { c.timed[i] = entry }
+ else if c.timed.len() < c.capacity { c.timed.push(entry) } else {
+  // A bounded cache may evict a tombstone. Conservatively reject older
+  // publications globally after any eviction.
+  let previous = c.timed[victim].received
+  if c.retired_through is .Some(floor) {
+   if previous > floor { c.retired_through = .Some(previous) }
+  } else { c.retired_through = .Some(previous) }
+  c.timed[victim] = entry
+ }
+ cacheable
+}
+pub fn PolicyCache.put_positive_at(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64,
+ a: Answers, expires_at_ns: u64, received_ns: u64) -> bool {
+ if generation != c.generation { return false }
+ let has_data = a.len() > 0
+ timed_insert(mut c,name,kind,if has_data { .Some(a.clone()) } else { .None },.None,
+  if has_data && a.ttl != 0 && (a.ttl & 0x80000000) == 0 { std.num.min(expires_at_ns,expiry(received_ns,a.ttl)) } else { received_ns },received_ns)
+}
+pub fn PolicyCache.put_negative_at(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64,
+ reason: Negative, ttl: u32, received_ns: u64) -> bool {
+ if generation != c.generation { return false }
+ timed_insert(mut c,name,kind,.None,.Some(reason),expiry(received_ns,ttl),received_ns)
+}

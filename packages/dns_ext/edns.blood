@@ -1,0 +1,67 @@
+namespace blood_dns_ext
+
+/// Opt-in EDNS(0) UDP size. No DNSSEC flags or options are sent.
+@derive(Copy)
+pub struct EdnsProfile { priv udp_payload: u16 }
+pub fn EdnsProfile.new(udp_payload: u16) -> EdnsProfile fails { Error } {
+ if udp_payload < 512 || udp_payload > 1232 { fail Error.Invalid }
+ EdnsProfile { udp_payload }
+}
+priv fn append_opt(mut request: [u8], base: u64, profile: EdnsProfile) {
+ // The caller appends an OPT record in a zero-initialized request buffer.
+ std.bytes.store_u16_be_slice(mut request,base+1,41)
+ std.bytes.store_u16_be_slice(mut request,base+3,profile.udp_payload)
+ request[11] = 1
+}
+priv fn validate_edns(data: [u8]) -> bool {
+ if data.len() < 12 { return false }
+ let questions = std.bytes.load_u16_be(data,4).to_u64()
+ let answers = std.bytes.load_u16_be(data,6).to_u64()
+ let authority = std.bytes.load_u16_be(data,8).to_u64()
+ let additional = std.bytes.load_u16_be(data,10).to_u64()
+ if questions != 1 || answers+authority+additional > MAX_RECORDS { return false }
+ let (_,after) = (try decode_name(data,12)).ok() ?? return false
+ if after > data.len() || data.len()-after < 4 { return false }
+ let p = after+4
+ let opt = false
+ for i in 0..answers+authority+additional {
+  let (owner,next) = (try decode_name(data,p)).ok() ?? return false
+  if next > data.len() || data.len()-next < 10 { return false }
+  let typ = std.bytes.load_u16_be(data,next)
+  let size = std.bytes.load_u16_be(data,next+8).to_u64()
+  p = next+10
+  if size > data.len()-p { return false }
+  if typ == 41 {
+   if i < answers+authority || opt || owner.wire().len() != 1 { return false }
+   // This profile requires zero extended RCODE, version and flags.
+   if std.bytes.load_u32_be(data,next+4) != 0 || !valid_options(data[p..p+size]) { return false }
+   opt = true
+  }
+  p += size
+ }
+ p == data.len()
+}
+/// Resolve an address query with an explicitly selected EDNS(0) profile.
+pub fn resolve_edns(server: Server, name: Name, kind: QueryType, profile: EdnsProfile, deadline: u64) -> Answers
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ let reply = wire_exchange(server,name,qcode(kind),.Some(profile),deadline)?
+ response(reply.bytes[0..reply.len],std.bytes.load_u16_be(reply.bytes,0),name,kind)?
+}
+/// Typed discovery with EDNS(0), bounded aliases and one original deadline.
+pub fn discover_edns(server: Server, name: Name, kind: DiscoveryType, profile: EdnsProfile, deadline: u64) -> DiscoveryAnswers
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ discover_profile(server,name,kind,.Some(profile),deadline)?
+}
+
+/// RFC 6891 section 6.1.2. Skip unknown option codes only after checking the complete TLV.
+priv fn valid_options(data: [u8]) -> bool {
+    let at = 0u64
+    while at < data.len() {
+        if data.len()-at < 4 { return false }
+        let n = std.bytes.load_u16_be(data,at+2).to_u64()
+        at += 4
+        if n > data.len()-at { return false }
+        at += n
+    }
+    true
+}

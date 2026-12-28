@@ -1,0 +1,45 @@
+namespace blood_dns_ext
+
+test "resolver fails over from an unavailable server" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe, std.sys.Threads.Live } {
+  let p = alloc(136)?
+  defer Linux.free(p)
+  let (_,size) = address(p,.V4 { ip: 0x7f000001, port: 0 })
+  let raw = Linux.call(41,2,0x80002,0,0,0,0)
+  if raw < 0 { fail os_error() }
+  let fd = raw.to_i32()
+  defer { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0) }
+  if Linux.call(49,fd.to_u64(),p,size.to_u64(),0,0,0) < 0 { fail os_error() }
+  std.ffi.MutPtr.from_raw<u32>(p+32).write(32)
+  if Linux.call(51,fd.to_u64(),p,p+32,0,0,0) < 0 { fail os_error() }
+  let port = (std.ffi.Ptr.from_raw<u8>(p+2).read().to_u16() << 8) | std.ffi.Ptr.from_raw<u8>(p+3).read().to_u16()
+  std.ffi.MutPtr.from_raw<u64>(p).write(2)
+  std.ffi.MutPtr.from_raw<u64>(p+8).write(0)
+  if Linux.call(54,fd.to_u64(),1,20,p,16,0) < 0 { fail os_error() }
+  let n = Name.parse(b"example.test")?
+  let flights = Flights.new(1)?
+  let .Owner { ticket: owner } = flights.join(n,.A)? else { assert false; return }
+  let .Waiter { ticket: waiter } = flights.join(n,.A)? else { assert false; return }
+  let opts = std.sys.Thread.Options { name: .None, stack_bytes: .None }
+  match std.sys.Thread.spawn(fd,opts,mock) {
+   .Err(_) => assert false,
+   .Ok(thread) => {
+    let result: Option<Answers> = .None
+    let configured = try Resolver.new([Server.V4 { ip: 0x7f000001, port: 0 },Server.V4 { ip: 0x7f000001, port }],1,500000000)
+    match configured {
+     .Err(_) => (),
+     .Ok(resolver) => {
+      result = (try resolver.lookup(n,.A,std.perf.now_ns()+2000000000)).ok()
+      assert resolver.metrics().retries == 1
+     },
+    }
+    let served = std.sys.Thread.join(move thread)
+    assert served && result.is_some()
+    assert flights.complete(owner,result,.None)
+    assert flights.release(owner)
+    assert flights.poll(waiter) is .Some(_)
+    assert flights.release(waiter)
+   },
+  }
+ }
+}

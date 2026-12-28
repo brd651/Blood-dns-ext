@@ -1,0 +1,97 @@
+namespace blood_dns_ext
+
+@derive(Copy)
+pub enum HostPolicy { Partial, Strict }
+pub enum HostOutcome {
+ Resolved { host: ResolvedHost },
+ Failed { error: Error, ipv4: FamilyResult, ipv6: FamilyResult },
+}
+priv struct HostFamily {
+ priv ticket: Option<Subscription>, priv current: Name, priv seen: Vec<Name>, priv until: u64, priv result: Option<FamilyResult>,
+}
+pub struct HostLookup {
+ priv resolver: Resolver, priv generation: u64, priv deadline: u64, priv policy: HostPolicy,
+ priv ipv4: HostFamily, priv ipv6: HostFamily,
+}
+pub fn HostLookup.start(mut c: ResolverCoordinator, resolver: Resolver, name: Name, generation: u64,
+ deadline: u64, policy: HostPolicy) -> HostLookup needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ let a = c.subscribe_resolver(resolver,name,.A,generation,deadline,deadline)?
+ let b = try c.subscribe_resolver(resolver,name,.Aaaa,generation,deadline,deadline)
+ match move b {
+  .Err(e) => { let _ = c.cancel(a); fail e },
+  .Ok(ticket) => {
+   let seen4: Vec<Name> = []
+   let seen6: Vec<Name> = []
+   seen4.push(name); seen6.push(name)
+   HostLookup { resolver: resolver.clone(), generation, deadline, policy,
+    ipv4: HostFamily { ticket: .Some(a), current: name, seen: seen4, until: std.u64.MAX, result: .None },
+    ipv6: HostFamily { ticket: .Some(ticket), current: name, seen: seen6, until: std.u64.MAX, result: .None } }
+  },
+ }
+}
+pub fn HostLookup.ticket(h: HostLookup, kind: QueryType) -> Option<Subscription> {
+ match kind { .A => h.ipv4.ticket, .Aaaa => h.ipv6.ticket }
+}
+priv fn collect_family(mut f: HostFamily, mut c: ResolverCoordinator, resolver: Resolver, generation: u64,
+ kind: QueryType, deadline: u64) needs { Linux, std.Unsafe, std.sys.Random } {
+ let .Some(ticket) = f.ticket else { return }
+ let .Some((answer,error)) = c.poll(ticket) else { return }
+ let received = if c.received_at(ticket) is .Some(n) { n } else { std.perf.now_ns() }
+ let _ = c.cancel(ticket)
+ f.ticket = .None
+ if error is .Some(e) { f.result = .Some(.Failed { error: e }); return }
+ let .Some(a) = answer else { f.result = .Some(.Failed { error: .Protocol }); return }
+ let until = expiry(received,a.ttl)
+ if until < f.until { f.until = until }
+ if a.len() > 0 {
+  f.result = .Some(.Found { answers: a, expires_at_ns: f.until })
+  return
+ }
+ if a.alias is .Some(next) {
+  if f.seen.len() >= 16 { f.result = .Some(.Failed { error: .Protocol }); return }
+  for prior in f.seen {
+   if prior.same(next) { f.result = .Some(.Failed { error: .Protocol }); return }
+  }
+  f.seen.push(next)
+  f.current = next
+  match try c.subscribe_resolver(resolver,next,kind,generation,deadline,deadline) {
+   .Ok(t) => { f.ticket = .Some(t) },
+   .Err(e) => { f.result = .Some(.Failed { error: e }) },
+  }
+  return
+ }
+ f.result = .Some(.Found { answers: a, expires_at_ns: received })
+}
+/// Detach poller registrations before collecting. Alias continuation may replace tickets.
+pub fn HostLookup.collect(mut h: HostLookup, mut c: ResolverCoordinator) needs { Linux, std.Unsafe, std.sys.Random } {
+ collect_family(mut h.ipv4,mut c,h.resolver,h.generation,.A,h.deadline)
+ collect_family(mut h.ipv6,mut c,h.resolver,h.generation,.Aaaa,h.deadline)
+}
+priv fn temporary(result: FamilyResult) -> Option<Error> {
+ match result {
+  .Failed { error } => match error {
+   .Timeout => .Some(.Timeout), .Os { code } => .Some(.Os { code }),
+   .Response { code } => if code == 2 || code == 5 { .Some(.Response { code }) } else { .None },
+   _ => .None,
+  },
+  _ => .None,
+ }
+}
+pub fn HostLookup.result(h: HostLookup) -> Option<HostOutcome> {
+ let .Some(v4) = h.ipv4.result else { return .None }
+ let .Some(v6) = h.ipv6.result else { return .None }
+ let ipv4 = v4.clone()
+ let ipv6 = v6.clone()
+ if h.policy is .Strict {
+  if temporary(ipv4) is .Some(error) { return .Some(.Failed { error, ipv4, ipv6 }) }
+  if temporary(ipv6) is .Some(error) { return .Some(.Failed { error, ipv4, ipv6 }) }
+ }
+ let a = match ipv4 { .Found { answers, expires_at_ns } => if answers.len() > 0 { expires_at_ns } else { std.u64.MAX }, _ => std.u64.MAX }
+ let b = match ipv6 { .Found { answers, expires_at_ns } => if answers.len() > 0 { expires_at_ns } else { std.u64.MAX }, _ => std.u64.MAX }
+ let until = if a < b { a } else { b }
+ .Some(.Resolved { host: ResolvedHost { ipv4, ipv6, expires_at_ns: if until == std.u64.MAX { 0 } else { until }, config_generation: h.generation } })
+}
+pub fn HostLookup.close(move h: HostLookup, mut c: ResolverCoordinator) needs { Linux } {
+ if h.ipv4.ticket is .Some(t) { let _ = c.cancel(t) }
+ if h.ipv6.ticket is .Some(t) { let _ = c.cancel(t) }
+}

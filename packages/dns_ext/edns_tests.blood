@@ -1,0 +1,40 @@
+namespace blood_dns_ext
+
+test "EDNS profile bounds and response OPT validation" {
+ assert (try EdnsProfile.new(511)).is_err()
+ assert (try EdnsProfile.new(1233)).is_err()
+ let _ = EdnsProfile.new(512)?
+ let _ = EdnsProfile.new(1232)?
+ let name = Name.parse(b"edns.test")?
+ let packet = [0u8;128]
+ let n = query(mut packet,123,name,.A)?
+ packet[2] = 129; packet[3] = 128; packet[11] = 1
+ let opt = [0u8,0,41,4,208,0,0,0,0,0,0]
+ for i in 0..opt.len() { packet[n+i] = opt[i] }
+ assert validate_edns(packet[0..n+opt.len()])
+ packet[n+6] = 1
+ assert !validate_edns(packet[0..n+opt.len()])
+ packet[n+6] = 0; packet[n+8] = 1
+ assert !validate_edns(packet[0..n+opt.len()])
+ packet[n+8] = 0; packet[11] = 2
+ for i in 0..opt.len() { packet[n+opt.len()+i] = opt[i] }
+ assert !validate_edns(packet[0..n+2*opt.len()])
+}
+
+test "unknown EDNS options require complete lengths and values" {
+    let packet = [0u8;128]
+    let at = query(mut packet,42,Name.parse(b"example.test")?,.A)?
+    packet[2] = 129
+    packet[3] = 128
+    packet[11] = 1
+    let opt = [0u8,0,41,4,208,0,0,0,0,0,10,253,233,0,2,99,100,253,234,0,0]
+    for i in 0..opt.len() { packet[at+i] = opt[i] }
+    assert validate_edns(packet[0..at+opt.len()])
+    for n in [1u64,2,3,4,5,7,8,9] {
+        packet[at+10] = n.to_u8()
+        assert !validate_edns(packet[0..at+11+n])
+    }
+    packet[at+10] = 10
+    packet[at+14] = 7
+    assert !validate_edns(packet[0..at+opt.len()])
+}

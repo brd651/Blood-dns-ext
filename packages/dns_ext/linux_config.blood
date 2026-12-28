@@ -1,0 +1,108 @@
+namespace blood_dns_ext
+
+pub struct ConfigOptions {
+ pub use_files: bool, pub attempts: u32, pub slice_ns: u64,
+ pub overrides: Vec<Server>,
+}
+pub struct ConfigSnapshot {
+ priv resolver: Resolver, priv hosts: [u8;65536], priv hosts_len: u64,
+ priv search: Search, pub generation: u64,
+}
+priv fn read_config_file(path: [u8], mut out: [u8]) -> u64 needs { Linux, std.Unsafe } fails { Error } {
+ let p = alloc(out.len()+1)?
+ defer Linux.free(p)
+ let name = alloc(path.len()+1)?
+ defer Linux.free(name)
+ for i in 0..path.len() { std.ffi.MutPtr.from_raw<u8>(name+i).write(path[i]) }
+ let fd = Linux.call(257,(-100i64).to_u64(),name,0x80000,0,0,0)
+ if fd < 0 { fail os_error() }
+ defer { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0) }
+ let count = 0u64
+ while count <= out.len() {
+  let n = Linux.call(0,fd.to_u64(),p+count,out.len()+1-count,0,0,0)
+  if n < 0 { if errno() == 4 { continue }; fail os_error() }
+  if n == 0 { break }
+  count += n.to_u64()
+ }
+ if count > out.len() { fail Error.TooLarge }
+ for i in 0..count { out[i] = std.ffi.Ptr.from_raw<u8>(p+i).read() }
+ count
+}
+pub fn load_config(options: ConfigOptions, generation: u64) -> ConfigSnapshot
+ needs { Linux, std.Unsafe } fails { Error } {
+ if generation == 0 { fail Error.Invalid }
+ let hosts = [0u8;65536]
+ let hosts_len = 0u64
+ let search = Search.new([],1)?
+ let servers: Vec<Server> = []
+ for server in options.overrides { servers.push(server) }
+ if options.use_files {
+  let data = [0u8;65536]
+  let n = read_config_file(b"/etc/resolv.conf",mut data)?
+  search = Config.search(data[0..n])?
+  if servers.len() == 0 {
+   let config = Config.parse(data[0..n])?
+   for server in config.servers { servers.push(server) }
+  }
+  hosts_len = read_config_file(b"/etc/hosts",mut hosts)?
+ }
+ // Bound the list and validate attempt policy through the existing constructor.
+ if servers.len() == 0 || servers.len() > 8 || options.attempts == 0 ||
+    options.attempts > 4 || options.slice_ns == 0 { fail Error.Invalid }
+ let resolver = Resolver { servers, attempts: options.attempts, slice_ns: options.slice_ns,
+  queries: 0, retries: 0, failures: 0 }
+ ConfigSnapshot { resolver, hosts, hosts_len, search, generation }
+}
+/// A failed reload leaves the previous snapshot owned by the caller.
+pub fn reload_config(previous_generation: u64, options: ConfigOptions) -> ConfigSnapshot
+ needs { Linux, std.Unsafe } fails { Error } {
+ if previous_generation == std.u64.MAX { fail Error.NoSpace }
+ load_config(options,previous_generation+1)?
+}
+pub fn ConfigSnapshot.resolve_host(mut s: ConfigSnapshot, name: Name, deadline: u64) -> ResolvedHost
+ needs { Linux, std.Unsafe, std.sys.Random } {
+ if hosts_lookup(s.hosts[0..s.hosts_len],name) is .Some(ip) {
+  let addresses: Vec<Ip> = []
+  addresses.push(ip)
+  let found = FamilyResult.Found { answers: Answers { addresses, ttl: 0, alias: .None }, expires_at_ns: std.perf.now_ns() }
+  let missing = FamilyResult.Failed { error: Error.Invalid }
+  let now = std.perf.now_ns()
+  match ip {
+   .V4 { .. } => return ResolvedHost { ipv4: found, ipv6: missing, expires_at_ns: now, config_generation: s.generation },
+   .V6 { .. } => return ResolvedHost { ipv4: missing, ipv6: found, expires_at_ns: now, config_generation: s.generation },
+  }
+ }
+ s.resolver.resolve_host(name,deadline,s.generation)
+}
+pub fn ConfigSnapshot.candidates(s: ConfigSnapshot, text: [u8]) -> Vec<Name> fails { Error } {
+ s.search.candidates(text)?
+}
+/// Resolve search candidates in configured order within the original deadline.
+/// Scoped literals use parse_literal so callers can retain their interface scope.
+pub fn ConfigSnapshot.resolve_text(mut s: ConfigSnapshot, text: [u8], deadline: u64) -> ResolvedHost
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ if parse_literal(text) is .Some(literal) {
+  if literal.scope != 0 { fail Error.Invalid }
+  let list: Vec<Ip> = []
+  list.push(literal.address)
+  let found = FamilyResult.Found { answers: Answers { addresses: list, ttl: 0, alias: .None }, expires_at_ns: std.perf.now_ns() }
+  let absent = FamilyResult.Failed { error: .Invalid }
+  let now = std.perf.now_ns()
+  match literal.address {
+   .V4 { .. } => return ResolvedHost { ipv4: found, ipv6: absent, expires_at_ns: now, config_generation: s.generation },
+   .V6 { .. } => return ResolvedHost { ipv4: absent, ipv6: found, expires_at_ns: now, config_generation: s.generation },
+  }
+ }
+ let candidates = s.candidates(text)?
+ let last: Option<ResolvedHost> = .None
+ for candidate in candidates {
+  if std.perf.now_ns() >= deadline { fail Error.Timeout }
+  let result = s.resolve_host(candidate,deadline)
+  let a = match result.ipv4 { .Found { answers, .. } => answers.len() > 0, _ => false }
+  let b = match result.ipv6 { .Found { answers, .. } => answers.len() > 0, _ => false }
+  if a || b { return result }
+  last = .Some(result)
+ }
+ if last is .Some(result) { return result }
+ fail Error.Invalid
+}

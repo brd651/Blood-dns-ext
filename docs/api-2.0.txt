@@ -1,0 +1,138 @@
+Package { name: "blood_dns_ext" version: "*" test_caps: [.Random, .Scheduler] ffi: Ffi { symbols: ["syscall", "calloc", "free", "__errno_location", "sendto", "recvfrom"] } }
+blood_dns_ext.Admission | pub enum Admission { Owner { ticket: Ticket }, Waiter { ticket: Ticket } }
+blood_dns_ext.Answers | pub struct Answers { priv addresses: Vec<Ip>, pub ttl: u32, pub alias: Option<Name> }
+blood_dns_ext.Answers.get | pub fn Answers.get(a: Answers, index: u64) -> Option<Ip>
+blood_dns_ext.Answers.len | pub fn Answers.len(a: Answers) -> u64
+blood_dns_ext.AsyncQuery | pub struct AsyncQuery { priv fd: i32, priv retired_fd: i32, priv server: Server, priv name: Name, priv kind: QueryType, priv id: u16, priv deadline: u64, priv phase: QueryPhase, priv request: [u8;514], priv request_len: u64, priv offset: u64, priv reply: [u8;16384], priv reply_len: u64, priv negative: Option<(Negative,u32)>, priv proof: Option<NegativeProof>, }
+blood_dns_ext.AsyncQuery.advance | pub fn AsyncQuery.advance(mut q: AsyncQuery) -> Option<Answers> needs { Linux, std.Unsafe } fails { Error }
+blood_dns_ext.AsyncQuery.close | pub fn AsyncQuery.close(move q: AsyncQuery) needs { Linux }
+blood_dns_ext.AsyncQuery.fd | pub fn AsyncQuery.fd(q: AsyncQuery) -> i32
+blood_dns_ext.AsyncQuery.interest | pub fn AsyncQuery.interest(q: AsyncQuery) -> u16
+blood_dns_ext.AsyncQuery.negative | pub fn AsyncQuery.negative(q: AsyncQuery) -> Option<(Negative,u32)>
+blood_dns_ext.AsyncQuery.proof | pub fn AsyncQuery.proof(q: AsyncQuery) -> Option<NegativeProof>
+blood_dns_ext.AsyncQuery.release_retired | pub fn AsyncQuery.release_retired(mut q: AsyncQuery) needs { Linux }
+blood_dns_ext.AsyncQuery.start | pub fn AsyncQuery.start(server: Server, name: Name, kind: QueryType, deadline: u64) -> AsyncQuery needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.CacheStats | pub struct CacheStats { pub hits: u64, pub misses: u64 }
+blood_dns_ext.CachedResolver | pub struct CachedResolver { priv snapshot: ConfigSnapshot, priv cache: PolicyCache }
+blood_dns_ext.CachedResolver.new | pub fn CachedResolver.new(snapshot: ConfigSnapshot, capacity: u64, max_ttl: u32) -> CachedResolver fails { Error }
+blood_dns_ext.CachedResolver.replace | pub fn CachedResolver.replace(mut c: CachedResolver, snapshot: ConfigSnapshot, capacity: u64, max_ttl: u32) fails { Error }
+blood_dns_ext.CachedResolver.resolve_host | pub fn CachedResolver.resolve_host(mut c: CachedResolver, name: Name, deadline: u64) -> ResolvedHost needs { Linux, std.Unsafe, std.sys.Random }
+blood_dns_ext.ClassifiedAnswer | pub struct ClassifiedAnswer { pub answers: Option<Answers>, pub error: Option<Error>, pub negative: Option<(Negative,u32)>, pub proof: Option<NegativeProof>, }
+blood_dns_ext.Config | pub struct Config { priv servers: Vec<Server>, pub unsupported: u64 }
+blood_dns_ext.Config.parse | pub fn Config.parse(data: [u8]) -> Config fails { Error }
+blood_dns_ext.Config.resolver | pub fn Config.resolver(c: Config, attempts: u32, slice_ns: u64) -> Resolver fails { Error }
+blood_dns_ext.Config.search | pub fn Config.search(data: [u8]) -> Search fails { Error }
+blood_dns_ext.ConfigOptions | pub struct ConfigOptions { pub use_files: bool, pub attempts: u32, pub slice_ns: u64, pub overrides: Vec<Server>, }
+blood_dns_ext.ConfigSnapshot | pub struct ConfigSnapshot { priv resolver: Resolver, priv hosts: [u8;65536], priv hosts_len: u64, priv search: Search, pub generation: u64, }
+blood_dns_ext.ConfigSnapshot.candidates | pub fn ConfigSnapshot.candidates(s: ConfigSnapshot, text: [u8]) -> Vec<Name> fails { Error }
+blood_dns_ext.ConfigSnapshot.resolve_host | pub fn ConfigSnapshot.resolve_host(mut s: ConfigSnapshot, name: Name, deadline: u64) -> ResolvedHost needs { Linux, std.Unsafe, std.sys.Random }
+blood_dns_ext.ConfigSnapshot.resolve_text | pub fn ConfigSnapshot.resolve_text(mut s: ConfigSnapshot, text: [u8], deadline: u64) -> ResolvedHost needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.CoordinatorStats | pub struct CoordinatorStats { pub attempts: u64, pub joins: u64, pub cancellations: u64, pub failures: u64 }
+blood_dns_ext.DiscoveryAnswers | pub struct DiscoveryAnswers { pub records: Vec<DiscoveryRecord>, pub expires_at_ns: u64, pub alias: Option<Name> }
+blood_dns_ext.DiscoveryRecord | pub enum DiscoveryRecord { Srv { priority: u16, weight: u16, port: u16, target: Name }, Txt { strings: Vec<Vec<u8>> }, Ptr { target: Name }, Mx { preference: u16, target: Name }, Ns { target: Name }, Cname { target: Name }, }
+blood_dns_ext.DiscoveryType | @derive(Copy) pub enum DiscoveryType { Srv, Txt, Ptr, Mx, Ns, Cname }
+blood_dns_ext.Dual | pub struct Dual { pub ipv4: Option<Answers>, pub ipv6: Option<Answers> }
+blood_dns_ext.EdnsProfile | @derive(Copy) pub struct EdnsProfile { priv udp_payload: u16 }
+blood_dns_ext.EdnsProfile.new | pub fn EdnsProfile.new(udp_payload: u16) -> EdnsProfile fails { Error }
+blood_dns_ext.Error | pub enum Error { Incomplete, Invalid, TooLarge, NoSpace, Protocol, Truncated, Response { code: u8 }, Timeout, Closed, Os { code: i32 } }
+blood_dns_ext.FamilyResult | pub enum FamilyResult { Found { answers: Answers, expires_at_ns: u64 }, Failed { error: Error }, }
+blood_dns_ext.FlightStats | pub struct FlightStats { pub shared: u64, pub cancelled: u64 }
+blood_dns_ext.Flights | pub struct Flights { priv slots: Vec<Flight>, priv capacity: u64, priv generation: u64, priv instance: u64, priv sequence: u64, priv shared: u64, priv cancelled: u64 }
+blood_dns_ext.Flights.cancel | pub fn Flights.cancel(mut f: Flights, t: Ticket) -> bool
+blood_dns_ext.Flights.complete | pub fn Flights.complete(mut f: Flights, t: Ticket, result: Option<Answers>, error: Option<Error>) -> bool
+blood_dns_ext.Flights.join | pub fn Flights.join(mut f: Flights, name: Name, kind: QueryType) -> Admission fails { Error }
+blood_dns_ext.Flights.new | pub fn Flights.new(capacity: u64) -> Flights fails { Error }
+blood_dns_ext.Flights.poll | pub fn Flights.poll(f: Flights, t: Ticket) -> Option<(Option<Answers>,Option<Error>)>
+blood_dns_ext.Flights.release | pub fn Flights.release(mut f: Flights, t: Ticket) -> bool
+blood_dns_ext.Flights.stats | pub fn Flights.stats(f: Flights) -> FlightStats
+blood_dns_ext.HostLookup | pub struct HostLookup { priv resolver: Resolver, priv generation: u64, priv deadline: u64, priv policy: HostPolicy, priv ipv4: HostFamily, priv ipv6: HostFamily, }
+blood_dns_ext.HostLookup.close | pub fn HostLookup.close(move h: HostLookup, mut c: ResolverCoordinator) needs { Linux }
+blood_dns_ext.HostLookup.collect | pub fn HostLookup.collect(mut h: HostLookup, mut c: ResolverCoordinator) needs { Linux, std.Unsafe, std.sys.Random }
+blood_dns_ext.HostLookup.result | pub fn HostLookup.result(h: HostLookup) -> Option<HostOutcome>
+blood_dns_ext.HostLookup.start | pub fn HostLookup.start(mut c: ResolverCoordinator, resolver: Resolver, name: Name, generation: u64, deadline: u64, policy: HostPolicy) -> HostLookup needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.HostLookup.ticket | pub fn HostLookup.ticket(h: HostLookup, kind: QueryType) -> Option<Subscription>
+blood_dns_ext.HostOutcome | pub enum HostOutcome { Resolved { host: ResolvedHost }, Failed { error: Error, ipv4: FamilyResult, ipv6: FamilyResult }, }
+blood_dns_ext.HostPolicy | @derive(Copy) pub enum HostPolicy { Partial, Strict }
+blood_dns_ext.Ip | @derive(Copy) pub enum Ip { V4 { addr: u32 }, V6 { hi: u64, lo: u64 } }
+blood_dns_ext.Linux | pub shareable extern service Linux { fn call(n: i64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 = "syscall" fn alloc(n: u64, size: u64) -> u64 = "calloc" fn free(p: u64) = "free" fn errno() -> u64 = "__errno_location" fn sendto(fd: i32, @ptr data: [u8], n: u64, flags: i32, addr: u64, size: u32) -> i64 = "sendto" fn recvfrom(fd: i32, @ptr mut data: [u8], n: u64, flags: i32, addr: u64, size: u64) -> i64 = "recvfrom" fn recv_peer(fd: i32, @ptr mut data: [u8], n: u64, flags: i32, @ptr mut addr: [u8], @ptr mut size: [u32]) -> i64 = "recvfrom" fn send_peer(fd: i32, @ptr data: [u8], n: u64, flags: i32, @ptr addr: [u8], size: u32) -> i64 = "sendto" }
+blood_dns_ext.LiteralAddress | pub struct LiteralAddress { pub address: Ip, pub scope: u32 }
+blood_dns_ext.MAX_PACKET | pub const MAX_PACKET: u64 = 65535
+blood_dns_ext.MAX_RECORDS | pub const MAX_RECORDS: u64 = 256
+blood_dns_ext.Metrics | pub struct Metrics { pub queries: u64, pub retries: u64, pub failures: u64 }
+blood_dns_ext.Name | @derive(Copy) pub struct Name { priv bytes: [u8;255], priv len: u64 }
+blood_dns_ext.Name.parse | pub fn Name.parse(text: [u8]) -> Name fails { Error }
+blood_dns_ext.Name.same | pub fn Name.same(n: Name, other: Name) -> bool
+blood_dns_ext.Name.wire | pub fn Name.wire(n: Name) -> [u8] from { n }
+blood_dns_ext.Negative | @derive(Copy) pub enum Negative { NameMissing, TypeMissing }
+blood_dns_ext.NegativeProof | pub struct NegativeProof { pub terminal: Name, pub reason: Negative, pub ttl: u32 }
+blood_dns_ext.PolicyCache | pub struct PolicyCache { priv hits: u64, priv misses: u64, priv generation: u64, priv failures: Vec<FailureEntry>, priv capacity: u64, priv timed: Vec<TimedEntry>, priv max_ttl: u32, priv retired_through: Option<u64>, }
+blood_dns_ext.PolicyCache.backoff | pub fn PolicyCache.backoff(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, error: Error, now: u64) -> bool
+blood_dns_ext.PolicyCache.failure | pub fn PolicyCache.failure(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, now: u64) -> Option<Error>
+blood_dns_ext.PolicyCache.get_at | pub fn PolicyCache.get_at(c: PolicyCache, name: Name, kind: QueryType, generation: u64, now_ns: u64) -> Option<TimedHit>
+blood_dns_ext.PolicyCache.lookup_at | pub fn PolicyCache.lookup_at(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, now_ns: u64) -> Option<TimedHit>
+blood_dns_ext.PolicyCache.new | pub fn PolicyCache.new(capacity: u64, max_ttl: u32, generation: u64) -> PolicyCache fails { Error }
+blood_dns_ext.PolicyCache.put_negative_at | pub fn PolicyCache.put_negative_at(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, reason: Negative, ttl: u32, received_ns: u64) -> bool
+blood_dns_ext.PolicyCache.put_positive_at | pub fn PolicyCache.put_positive_at(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, a: Answers, expires_at_ns: u64, received_ns: u64) -> bool
+blood_dns_ext.PolicyCache.stats | pub fn PolicyCache.stats(c: PolicyCache) -> CacheStats
+blood_dns_ext.QueryPhase | pub enum QueryPhase { UdpSend, UdpRead, TcpConnect, TcpWrite, TcpPrefix, TcpBody, Done }
+blood_dns_ext.QueryType | @derive(Copy) pub enum QueryType { A, Aaaa }
+blood_dns_ext.ResolvedHost | pub struct ResolvedHost { pub ipv4: FamilyResult, pub ipv6: FamilyResult, pub expires_at_ns: u64, pub config_generation: u64, }
+blood_dns_ext.Resolver | pub struct Resolver { priv servers: Vec<Server>, priv attempts: u32, priv slice_ns: u64, priv queries: u64, priv retries: u64, priv failures: u64, }
+blood_dns_ext.Resolver.addresses | pub fn Resolver.addresses(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> Answers needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.Resolver.classified | pub fn Resolver.classified(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> ClassifiedAnswer needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.Resolver.dual | pub fn Resolver.dual(mut r: Resolver, name: Name, deadline: u64) -> Dual needs { Linux, std.Unsafe, std.sys.Random }
+blood_dns_ext.Resolver.lookup | pub fn Resolver.lookup(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> Answers needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.Resolver.metrics | pub fn Resolver.metrics(r: Resolver) -> Metrics
+blood_dns_ext.Resolver.new | pub fn Resolver.new(servers: [Server], attempts: u32, slice_ns: u64) -> Resolver fails { Error }
+blood_dns_ext.Resolver.resolve_host | pub fn Resolver.resolve_host(mut r: Resolver, name: Name, deadline: u64, config_generation: u64) -> ResolvedHost needs { Linux, std.Unsafe, std.sys.Random }
+blood_dns_ext.ResolverCoordinator | pub struct ResolverCoordinator { priv slots: Vec<Work>, priv capacity: u64, priv max_subscribers: u64, priv instance: u64, priv sequence: u64, priv generation: u64, priv attempts: u64, priv joins: u64, priv cancellations: u64, priv failures: u64, }
+blood_dns_ext.ResolverCoordinator.advance | pub fn ResolverCoordinator.advance(mut c: ResolverCoordinator, t: Subscription) needs { Linux, std.Unsafe, std.sys.Random }
+blood_dns_ext.ResolverCoordinator.cache_result | pub fn ResolverCoordinator.cache_result(c: ResolverCoordinator, t: Subscription, mut cache: PolicyCache, now: u64) -> bool
+blood_dns_ext.ResolverCoordinator.cancel | pub fn ResolverCoordinator.cancel(mut c: ResolverCoordinator, t: Subscription) -> bool needs { Linux }
+blood_dns_ext.ResolverCoordinator.fd | pub fn ResolverCoordinator.fd(c: ResolverCoordinator, t: Subscription) -> Option<i32>
+blood_dns_ext.ResolverCoordinator.interest | pub fn ResolverCoordinator.interest(c: ResolverCoordinator, t: Subscription) -> u16
+blood_dns_ext.ResolverCoordinator.new | pub fn ResolverCoordinator.new(capacity: u64, max_subscribers: u64) -> ResolverCoordinator fails { Error }
+blood_dns_ext.ResolverCoordinator.poll | pub fn ResolverCoordinator.poll(c: ResolverCoordinator, t: Subscription) -> Option<(Option<Answers>,Option<Error>)> needs { Linux, std.Unsafe }
+blood_dns_ext.ResolverCoordinator.received_at | pub fn ResolverCoordinator.received_at(c: ResolverCoordinator, t: Subscription) -> Option<u64>
+blood_dns_ext.ResolverCoordinator.release_retired | pub fn ResolverCoordinator.release_retired(mut c: ResolverCoordinator, t: Subscription) needs { Linux }
+blood_dns_ext.ResolverCoordinator.shutdown | pub fn ResolverCoordinator.shutdown(move c: ResolverCoordinator) needs { Linux }
+blood_dns_ext.ResolverCoordinator.stats | pub fn ResolverCoordinator.stats(c: ResolverCoordinator) -> CoordinatorStats
+blood_dns_ext.ResolverCoordinator.subscribe | pub fn ResolverCoordinator.subscribe(mut c: ResolverCoordinator, server: Server, name: Name, kind: QueryType, config_generation: u64, deadline: u64, upstream_deadline: u64) -> Subscription needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.ResolverCoordinator.subscribe_resolver | pub fn ResolverCoordinator.subscribe_resolver(mut c: ResolverCoordinator, r: Resolver, name: Name, kind: QueryType, generation: u64, deadline: u64, upstream_deadline: u64) -> Subscription needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.Search | pub struct Search { priv suffixes: Vec<Name>, priv ndots: u32 }
+blood_dns_ext.Search.candidates | pub fn Search.candidates(s: Search, text: [u8]) -> Vec<Name> fails { Error }
+blood_dns_ext.Search.count | pub fn Search.count(s: Search) -> u64
+blood_dns_ext.Search.new | pub fn Search.new(suffixes: [Name], ndots: u32) -> Search fails { Error }
+blood_dns_ext.Server | @derive(Copy) pub enum Server { V4 { ip: u32, port: u16 }, V6 { hi: u64, lo: u64, port: u16, scope: u32 }, }
+blood_dns_ext.Session | pub linear struct Session { priv fd: i32, priv id: u16, priv name: Name, priv kind: QueryType, priv deadline: u64, }
+blood_dns_ext.Session.close | pub fn Session.close(move s: Session) needs { Linux }
+blood_dns_ext.Session.fd | pub fn Session.fd(s: Session) -> i32
+blood_dns_ext.Session.poll | pub fn Session.poll(s: Session) -> Option<Answers> needs { Linux, std.Unsafe } fails { Error }
+blood_dns_ext.Session.start | pub fn Session.start(server: Server, name: Name, kind: QueryType, deadline: u64) -> Session needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.Subscription | @derive(Copy) pub struct Subscription { priv instance: u64, priv slot: u64, priv generation: u64, priv id: u64 }
+blood_dns_ext.Subscription.same | pub fn Subscription.same(t: Subscription, other: Subscription) -> bool
+blood_dns_ext.Ticket | @derive(Copy) pub struct Ticket { priv instance: u64, priv slot: u64, priv generation: u64, priv subscriber: u64 }
+blood_dns_ext.TimedHit | pub enum TimedHit { Positive { answers: Answers, expires_at_ns: u64 }, Negative { reason: Negative, expires_at_ns: u64 }, }
+blood_dns_ext.discover | pub fn discover(server: Server, name: Name, kind: DiscoveryType, deadline: u64) -> DiscoveryAnswers needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.discover_edns | pub fn discover_edns(server: Server, name: Name, kind: DiscoveryType, profile: EdnsProfile, deadline: u64) -> DiscoveryAnswers needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.hosts_lookup | pub fn hosts_lookup(data: [u8], name: Name) -> Option<Ip>
+blood_dns_ext.load_config | pub fn load_config(options: ConfigOptions, generation: u64) -> ConfigSnapshot needs { Linux, std.Unsafe } fails { Error }
+blood_dns_ext.match_question | pub fn match_question(data: [u8], id: u16, name: Name, kind: QueryType) -> bool
+blood_dns_ext.negative_proof | pub fn negative_proof(data: [u8], id: u16, name: Name, kind: QueryType) -> Option<NegativeProof>
+blood_dns_ext.negative_ttl | pub fn negative_ttl(data: [u8], id: u16, name: Name, kind: QueryType) -> Option<(Negative,u32)>
+blood_dns_ext.parse_literal | pub fn parse_literal(text: [u8]) -> Option<LiteralAddress>
+blood_dns_ext.query | pub fn query(mut out: [u8], id: u16, name: Name, kind: QueryType) -> u64 fails { Error }
+blood_dns_ext.reload_config | pub fn reload_config(previous_generation: u64, options: ConfigOptions) -> ConfigSnapshot needs { Linux, std.Unsafe } fails { Error }
+blood_dns_ext.resolve | pub fn resolve(server: Server, name: Name, kind: QueryType, deadline: u64) -> Answers needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.resolve_classified | pub fn resolve_classified(server: Server, name: Name, kind: QueryType, deadline: u64) -> ClassifiedAnswer needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.resolve_edns | pub fn resolve_edns(server: Server, name: Name, kind: QueryType, profile: EdnsProfile, deadline: u64) -> Answers needs { Linux, std.Unsafe, std.sys.Random } fails { Error }
+blood_dns_ext.response | pub fn response(data: [u8], id: u16, name: Name, kind: QueryType) -> Answers fails { Error }
+adapters/runtime | Package { name: "blood_dns_ext_runtime" version: "*" test_caps: [.Random] ffi: Ffi {} deps: [ Dep { name: "blood_dns_ext", source: .Path { path: "../../packages/dns_ext" }, allow_ffi: true }, Dep { name: "brt_events", source: .Path { path: "../../../blood-runtime/packages/events" }, allow_ffi: true } ] }
+adapters/runtime | pub fn CoordinatorInterest.detach(i: CoordinatorInterest, mut poller: brt_events.Poller) needs { brt_events.Native, std.Unsafe } fails { brt_events.Error }
+adapters/runtime | pub fn CoordinatorInterest.receive(i: CoordinatorInterest, event: brt_events.Event, poller: brt_events.Poller, mut coordinator: blood_dns_ext.ResolverCoordinator, ticket: blood_dns_ext.Subscription) needs { blood_dns_ext.Linux, std.Unsafe, std.sys.Random }
+adapters/runtime | pub fn Interest.detach(i: Interest, mut poller: brt_events.Poller) needs { brt_events.Native, std.Unsafe } fails { brt_events.Error }
+adapters/runtime | pub fn Interest.receive(i: Interest, event: brt_events.Event, session: blood_dns_ext.Session) -> Option<blood_dns_ext.Answers> needs { blood_dns_ext.Linux, std.Unsafe } fails { blood_dns_ext.Error }
+adapters/runtime | pub fn attach(mut poller: brt_events.Poller, session: blood_dns_ext.Session) -> Interest needs { brt_events.Native, std.Unsafe } fails { brt_events.Error }
+adapters/runtime | pub fn attach_coordinator(mut poller: brt_events.Poller, coordinator: blood_dns_ext.ResolverCoordinator, ticket: blood_dns_ext.Subscription) -> CoordinatorInterest needs { brt_events.Native, std.Unsafe } fails { brt_events.Error }
+adapters/runtime | pub struct CoordinatorInterest { priv registration: brt_events.Registration, priv fd: i32, priv ticket: blood_dns_ext.Subscription, }
+adapters/runtime | pub struct Interest { priv registration: brt_events.Registration, priv fd: i32 }

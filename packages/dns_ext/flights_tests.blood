@@ -1,0 +1,47 @@
+namespace blood_dns_ext
+
+test "shared flights allow waiter release and reject stale tickets" {
+ let f = Flights.new(1)?
+ let n = Name.parse(b"example.test")?
+ let .Owner { ticket: owner } = f.join(n,.A)? else { assert false; return }
+ let .Waiter { ticket: waiter } = f.join(n,.A)? else { assert false; return }
+ assert f.poll(waiter).is_none()
+ assert f.complete(owner,.None,.Some(.Timeout))
+ assert f.release(owner)
+ assert f.poll(waiter) is .Some(_)
+ assert f.release(waiter)
+ let _ = f.join(n,.A)?
+ assert !f.release(owner)
+}
+
+test "flight tickets are independent and owner abandonment wakes waiters" {
+ let f = Flights.new(1)?
+ let other = Flights.new(1)?
+ let n = Name.parse(b"example.test")?
+ let .Owner { ticket: owner } = f.join(n,.A)? else { assert false; return }
+ let .Waiter { ticket: a } = f.join(n,.A)? else { assert false; return }
+ let .Waiter { ticket: b } = f.join(n,.A)? else { assert false; return }
+ let _ = other.join(n,.A)?
+ assert !other.release(owner)
+ assert !f.complete(a,.None,.Some(.Timeout))
+ assert f.release(a)
+ assert !f.release(a)
+ assert f.release(owner)
+ let .Some((_,error)) = f.poll(b) else { assert false; return }
+ assert error is .Some(.Closed)
+ assert f.release(b)
+ assert !f.release(b)
+}
+
+
+test "cancellation and share counters are scoped" {
+ let n = Name.parse(b"example.test")?
+
+ let flights = Flights.new(1)?
+ let .Owner { ticket: owner } = flights.join(n,.A)? else { assert false; return }
+ let .Waiter { ticket: waiter } = flights.join(n,.A)? else { assert false; return }
+ assert flights.cancel(waiter)
+ assert !flights.cancel(waiter)
+ assert flights.stats().shared == 1 && flights.stats().cancelled == 1
+ assert flights.release(owner)
+}

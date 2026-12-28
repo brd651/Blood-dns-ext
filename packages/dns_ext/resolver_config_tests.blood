@@ -1,0 +1,23 @@
+namespace blood_dns_ext
+
+test "configuration and hosts files use bounded explicit input" {
+ assert ipv4(b"127.0.0.1") is .Some(0x7f000001)
+ assert ipv4(b"256.1.2.3").is_none()
+ let c = Config.parse(b"# local\nnameserver 127.0.0.1\nsearch example.test\n")?
+ assert c.unsupported == 1
+ let r = c.resolver(2,1000000)?
+ assert r.metrics().queries == 0
+ let n = Name.parse(b"alias")?
+ assert hosts_lookup(b"127.0.0.1 host alias # comment\n",n) is .Some(.V4 { addr: 0x7f000001 })
+ assert (try Config.parse(b"nameserver bad")).is_err()
+}
+
+test "IPv6 compressed notation and configuration" {
+ assert ipv6(b"::1") is .Some(.V6 { hi: 0, lo: 1 })
+ assert ipv6(b"2001:db8::1") is .Some(.V6 { hi: 0x20010db800000000, lo: 1 })
+ assert ipv6(b"1::2::3").is_none()
+ let c = Config.parse(b"nameserver ::1\n")?
+ let _ = c.resolver(1,1000000)?
+ let n = Name.parse(b"local")?
+ assert hosts_lookup(b"::1 local\n",n) is .Some(.V6 { hi: 0, lo: 1 })
+}

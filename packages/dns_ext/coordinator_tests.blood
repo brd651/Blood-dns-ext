@@ -1,0 +1,150 @@
+namespace blood_dns_ext
+
+test "expired asynchronous work never opens a socket" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
+  let n = Name.parse(b"expired.test")?
+  assert (try AsyncQuery.start(.V4 { ip: 0x7f000001, port: 53 },n,.A,0)).is_err()
+  let c = ResolverCoordinator.new(2,4)?
+  assert (try c.subscribe(.V4 { ip: 0x7f000001, port: 53 },n,.A,1,0,0)).is_err()
+ }
+}
+
+test "coordinator retains shared work after first subscriber cancels" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
+  let c = ResolverCoordinator.new(1,3)?
+  let n = Name.parse(b"shared.test")?
+  let until = std.perf.now_ns()+2000000000
+  let server = Server.V4 { ip: 0x7f000001, port: 53 }
+  let first = c.subscribe(server,n,.A,1,until,until)?
+  let second = c.subscribe(server,n,.A,1,until,until)?
+  assert c.fd(first) is .Some(_)
+  assert c.cancel(first)
+  assert c.fd(second) is .Some(_)
+  assert c.fd(first).is_none()
+  assert c.cancel(second)
+  assert !c.cancel(second)
+ }
+}
+
+test "coordinator switches a real UDP query to split-capable TCP after first caller leaves" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe, std.sys.Threads.Live } {
+  let p = alloc(136)?
+  defer Linux.free(p)
+  let (_,size) = address(p,.V4 { ip: 0x7f000001, port: 0 })
+  let raw = Linux.call(41,2,0x80001,0,0,0,0)
+  if raw < 0 { fail os_error() }
+  let tcp = raw.to_i32()
+  defer { let _ = Linux.call(3,tcp.to_u64(),0,0,0,0,0) }
+  if Linux.call(49,tcp.to_u64(),p,size.to_u64(),0,0,0) < 0 { fail os_error() }
+  std.ffi.MutPtr.from_raw<u32>(p+32).write(32)
+  if Linux.call(51,tcp.to_u64(),p,p+32,0,0,0) < 0 { fail os_error() }
+  let port = (std.ffi.Ptr.from_raw<u8>(p+2).read().to_u16() << 8) |
+             std.ffi.Ptr.from_raw<u8>(p+3).read().to_u16()
+  let udp_raw = Linux.call(41,2,0x80002,0,0,0,0)
+  if udp_raw < 0 { fail os_error() }
+  let udp = udp_raw.to_i32()
+  defer { let _ = Linux.call(3,udp.to_u64(),0,0,0,0,0) }
+  if Linux.call(49,udp.to_u64(),p,size.to_u64(),0,0,0) < 0 ||
+     Linux.call(50,tcp.to_u64(),1,0,0,0,0) < 0 { fail os_error() }
+  std.ffi.MutPtr.from_raw<u64>(p+40).write(3)
+  std.ffi.MutPtr.from_raw<u64>(p+48).write(0)
+  if Linux.call(54,tcp.to_u64(),1,20,p+40,16,0) < 0 ||
+     Linux.call(54,udp.to_u64(),1,20,p+40,16,0) < 0 { fail os_error() }
+  let name = Name.parse(b"example.com")?
+  let opts = std.sys.Thread.Options { name: .None, stack_bytes: .None }
+  let c = ResolverCoordinator.new(2,4)?
+  let until = std.perf.now_ns()+5000000000
+  let server = Server.V4 { ip: 0x7f000001, port }
+  let first = c.subscribe(server,name,.A,1,until,until)?
+  let second = c.subscribe(server,name,.A,1,until,until)?
+  match std.sys.Thread.spawn(move (udp,tcp),opts,truncated_mock) {
+   .Err(_) => assert false,
+   .Ok(thread) => {
+    let initial = c.fd(second)
+    assert c.cancel(first)
+    let result: Option<(Option<Answers>,Option<Error>)> = .None
+    while result.is_none() && std.perf.now_ns() < until {
+     c.advance(second)
+     if c.fd(second) != initial { c.release_retired(second) }
+     result = c.poll(second)
+    }
+    assert result is .Some((.Some(a),_)) && a.len() == 1
+    assert c.cancel(second)
+    c.shutdown()
+    assert std.sys.Thread.join(move thread)
+   },
+  }
+ }
+}
+
+priv fn soa_fixture(code: u8) -> ([u8;512],u64) fails { Error } {
+ let packet = [0u8;512]
+ let name = Name.parse(b"example.test")?
+ let size = query(mut packet,0x1234,name,.A)?
+ packet[2] = 0x81
+ packet[3] = 0x80 | code
+ packet[9] = 1
+ let soa = [0xc0u8,0x0c,0,6,0,1,0,0,0,60,0,24,
+  0xc0,0x0c,0xc0,0x0c,0,0,0,1,0,0,0,2,0,0,0,3,0,0,0,4,0,0,0,30]
+ for i in 0..soa.len() { packet[size+i] = soa[i] }
+ (packet,size+soa.len())
+}
+
+test "negative SOA validation distinguishes name and type absence" {
+ let name = Name.parse(b"example.test")?
+ let (packet,size) = soa_fixture(3)?
+ assert negative_ttl(packet[0..size],0x1234,name,.A) is .Some((.NameMissing,30))
+ assert negative_ttl(packet[0..size-1],0x1234,name,.A).is_none()
+ assert negative_ttl(packet[0..size],0x4321,name,.A).is_none()
+ assert negative_ttl(packet[0..size],0x1234,name,.Aaaa).is_none()
+ let (empty,empty_size) = soa_fixture(0)?
+ assert negative_ttl(empty[0..empty_size],0x1234,name,.A) is .Some((.TypeMissing,30))
+ let (failed,failed_size) = soa_fixture(2)?
+ assert negative_ttl(failed[0..failed_size],0x1234,name,.A).is_none()
+}
+
+test "one hundred subscribers survive independent cancellation" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
+  let c = ResolverCoordinator.new(1,128)?
+  let name = Name.parse(b"shared.test")?
+  let deadline = std.perf.now_ns()+5000000000
+  let server = Server.V4 { ip: 0x7f000001, port: 53 }
+  let tickets: Vec<Subscription> = []
+  for _ in 0..100 { tickets.push(c.subscribe(server,name,.A,1,deadline,deadline)?) }
+  let .Some(fd) = c.fd(tickets[0]) else { assert false; return }
+  for i in 1..100 { assert c.fd(tickets[i]) is .Some(current) && current == fd }
+  assert c.cancel(tickets[0])
+  for i in 1..100 {
+   assert c.fd(tickets[i]).is_some()
+   assert c.cancel(tickets[i])
+  }
+  c.shutdown()
+ }
+}
+
+test "coordinator isolates explicit servers and resolver policies and counts joins" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
+  let c = ResolverCoordinator.new(8,128)?
+  let name = Name.parse(b"policy.test")?
+  let until = std.perf.now_ns()+5000000000
+  let one = Server.V4 { ip: 0x7f000001, port: 53 }
+  let two = Server.V4 { ip: 0x7f000001, port: 54 }
+  let a = c.subscribe(one,name,.A,1,until,until)?
+  let b = c.subscribe(one,name,.A,1,until,until)?
+  let d = c.subscribe(two,name,.A,1,until,until)?
+  let r1 = Resolver.new([one,two],1,1000000000)?
+  let r2 = Resolver.new([one,two],2,1000000000)?
+  let r3 = Resolver.new([two,one],1,1000000000)?
+  let r4 = Resolver.new([one,two],1,2000000000)?
+  let e = c.subscribe_resolver(r1,name,.A,1,until,until)?
+  let f = c.subscribe_resolver(r2,name,.A,1,until,until)?
+  let g = c.subscribe_resolver(r3,name,.A,1,until,until)?
+  let h = c.subscribe_resolver(r4,name,.A,1,until,until)?
+  let i = c.subscribe_resolver(r1,name,.A,1,until,until)?
+  assert c.stats().attempts == 6 && c.stats().joins == 2
+  assert c.cancel(a) && c.cancel(b) && c.cancel(d)
+  assert c.cancel(e) && c.cancel(f) && c.cancel(g) && c.cancel(h) && c.cancel(i)
+  assert c.stats().cancellations == 8 && c.stats().failures == 0
+  c.shutdown()
+ }
+}

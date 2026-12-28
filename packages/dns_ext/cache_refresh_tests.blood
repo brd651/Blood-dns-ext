@@ -1,0 +1,37 @@
+namespace blood_dns_ext
+
+test "uncacheable refresh invalidates only the matching name and type" {
+ let name = Name.parse(b"example.com")?
+ let other = Name.parse(b"other.example")?
+ let packet = [0u8;512]
+ let n = query(mut packet,7,name,.A)?
+ let size = add_a(mut packet,n)?
+ let positive = response(packet[0..size],7,name,.A)?
+ let cache = PolicyCache.new(3,60,1)?
+ let _ = cache.put_positive_at(name,.A,1,positive,expiry(100000000000,positive.ttl),100000000000)
+ let _ = cache.put_positive_at(other,.A,1,positive,expiry(100000000000,positive.ttl),100000000000)
+ let packet6 = [0u8;512]
+ let q6 = query(mut packet6,8,name,.Aaaa)?
+ let tail6 = b"\xc0\x0c\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+ packet6[2] = 0x81; packet6[3] = 0x80; packet6[7] = 1
+ for i in 0..tail6.len() { packet6[q6+i] = tail6[i] }
+ let positive6 = response(packet6[0..q6+tail6.len()],8,name,.Aaaa)?
+ let _ = cache.put_positive_at(name,.Aaaa,1,positive6,expiry(100000000000,positive6.ttl),100000000000)
+ // Set the answer TTL to zero.
+ packet[n+6] = 0; packet[n+7] = 0; packet[n+8] = 0; packet[n+9] = 0
+ let zero = response(packet[0..size],7,name,.A)?
+ assert zero.ttl == 0 && zero.len() == 1
+ let _ = cache.put_positive_at(name,.A,1,zero,expiry(101000000000,zero.ttl),101000000000)
+ assert cache.get_at(name,.A,1,101000000000).is_none()
+ assert cache.get_at(other,.A,1,101000000000).is_some()
+ assert cache.get_at(name,.Aaaa,1,101000000000).is_some()
+ let _ = cache.put_positive_at(name,.A,1,positive,expiry(102000000000,positive.ttl),102000000000)
+ // A valid response with no answers is also an invalidation.
+ packet[6] = 0; packet[7] = 0
+ let empty = response(packet[0..n],7,name,.A)?
+ assert empty.len() == 0
+ let _ = cache.put_positive_at(name,.A,1,empty,expiry(103000000000,empty.ttl),103000000000)
+ assert cache.get_at(name,.A,1,103000000000).is_none()
+ assert cache.get_at(other,.A,1,103000000000).is_some()
+ assert cache.get_at(name,.Aaaa,1,103000000000).is_some()
+}

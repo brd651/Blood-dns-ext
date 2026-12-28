@@ -1,0 +1,90 @@
+namespace blood_dns_ext
+
+@derive(Copy)
+pub enum Ip { V4 { addr: u32 }, V6 { hi: u64, lo: u64 } }
+pub struct Answers { priv addresses: Vec<Ip>, pub ttl: u32, pub alias: Option<Name> }
+pub fn Answers.len(a: Answers) -> u64 { a.addresses.len() }
+pub fn Answers.get(a: Answers, index: u64) -> Option<Ip> {
+ if index >= a.addresses.len() { .None } else { .Some(a.addresses[index]) }
+}
+priv fn same_ip(a: Ip, b: Ip) -> bool {
+ match a {
+  .V4 { addr } => b is .V4 { addr: other } && addr == other,
+  .V6 { hi, lo } => b is .V6 { hi: h, lo: l } && hi == h && lo == l,
+ }
+}
+priv struct Record { priv owner: Name, priv kind: u16, priv ttl: u32, priv ip: Option<Ip>, priv alias: Option<Name> }
+/// Validate the response and question, then follow only answer-section CNAMEs.
+pub fn response(data: [u8], id: u16, name: Name, kind: QueryType) -> Answers fails { Error } {
+ if data.len() < 12 { fail Error.Incomplete }
+ if std.bytes.load_u16_be(data,0) != id || (data[2] & 0xf8) != 0x80 { fail Error.Protocol }
+ if !match_question(data,id,name,kind) { fail Error.Protocol }
+ if (data[2] & 2) != 0 { fail Error.Truncated }
+ let code = data[3] & 15
+ if std.bytes.load_u16_be(data,4) != 1 { fail Error.Protocol }
+ let (question,after) = decode_name(data,12)?
+ if !question.same(name) || after > data.len() || data.len()-after < 4 { fail Error.Protocol }
+ if std.bytes.load_u16_be(data,after) != qcode(kind) || std.bytes.load_u16_be(data,after+2) != 1 { fail Error.Protocol }
+ if code != 0 { fail Error.Response { code } }
+ let count = std.bytes.load_u16_be(data,6).to_u64()
+ let total = count+std.bytes.load_u16_be(data,8).to_u64()+std.bytes.load_u16_be(data,10).to_u64()
+ if total > MAX_RECORDS { fail Error.TooLarge }
+ let records: Vec<Record> = []
+ let p = after+4
+ for i in 0..total {
+  let (owner,next) = decode_name(data,p)?
+  if next > data.len() || data.len()-next < 10 { fail Error.Incomplete }
+  let typ = std.bytes.load_u16_be(data,next)
+  let cls = std.bytes.load_u16_be(data,next+2)
+  let ttl = ttl_value(std.bytes.load_u32_be(data,next+4))
+  let size = std.bytes.load_u16_be(data,next+8).to_u64()
+  p = next+10
+  if size > data.len()-p { fail Error.Incomplete }
+  if i < count && cls == 1 {
+   let ip: Option<Ip> = .None
+   let alias: Option<Name> = .None
+   if typ == 1 {
+    if size != 4 { fail Error.Protocol }
+    ip = .Some(.V4 { addr: std.bytes.load_u32_be(data,p) })
+   } else if typ == 28 {
+    if size != 16 { fail Error.Protocol }
+    ip = .Some(.V6 { hi: std.bytes.load_u64_be(data,p), lo: std.bytes.load_u64_be(data,p+8) })
+   } else if typ == 5 {
+    let (target,end) = decode_name(data,p)?
+    if end != p+size { fail Error.Protocol }
+    alias = .Some(target)
+   }
+   if ip.is_some() || alias.is_some() { records.push(Record { owner, kind: typ, ttl, ip, alias }) }
+  }
+  p += size
+ }
+ let current = name
+ let ttl = 0xffffffffu32
+ for _ in 0..17 {
+  let addresses: Vec<Ip> = []
+  let alias: Option<Name> = .None
+  for i in 0..records.len() {
+   let r = records[i]
+   if !r.owner.same(current) { continue }
+   if r.kind == qcode(kind) {
+    if r.ip is .Some(ip) {
+     let duplicate = false
+     for existing in addresses { if same_ip(existing,ip) { duplicate = true; break } }
+     if !duplicate { addresses.push(ip) }
+     if r.ttl < ttl { ttl = r.ttl }
+    }
+   } else if r.kind == 5 {
+    if alias.is_some() { fail Error.Protocol }
+    alias = r.alias
+    if r.ttl < ttl { ttl = r.ttl }
+   }
+  }
+  if addresses.len() != 0 {
+   if alias.is_some() { fail Error.Protocol }
+   return Answers { addresses, ttl, alias: .None }
+  }
+  if alias is .Some(target) { current = target; continue }
+  return Answers { addresses, ttl: if current.same(name) { 0 } else { ttl }, alias: if current.same(name) { .None } else { .Some(current) } }
+ }
+ fail Error.Protocol
+}

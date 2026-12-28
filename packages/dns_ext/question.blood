@@ -1,0 +1,33 @@
+namespace blood_dns_ext
+
+pub enum Error { Incomplete, Invalid, TooLarge, NoSpace, Protocol, Truncated, Response { code: u8 }, Timeout, Closed, Os { code: i32 } }
+pub const MAX_PACKET: u64 = 65535
+pub const MAX_RECORDS: u64 = 256
+@derive(Copy)
+pub enum QueryType { A, Aaaa }
+priv fn qcode(kind: QueryType) -> u16 { match kind { .A => 1, .Aaaa => 28 } }
+priv fn ttl_value(value: u32) -> u32 { if (value & 0x80000000) != 0 { 0 } else { value } }
+/// Validate the complete question before accepting truncation or answer data.
+pub fn match_question(data: [u8], id: u16, name: Name, kind: QueryType) -> bool {
+ match_question_code(data,id,name,qcode(kind))
+}
+priv fn match_question_code(data: [u8], id: u16, name: Name, code: u16) -> bool {
+ if data.len() < 12 || std.bytes.load_u16_be(data,0) != id || (data[2] & 0xf8) != 0x80 || std.bytes.load_u16_be(data,4) != 1 { return false }
+ let decoded = try decode_name(data,12)
+ match move decoded {
+  .Err(_) => false,
+  .Ok((question,after)) => question.same(name) && after <= data.len() && data.len()-after >= 4 &&
+    std.bytes.load_u16_be(data,after) == code && std.bytes.load_u16_be(data,after+2) == 1,
+ }
+}
+/// Encode a recursion-desired query with one IN question.
+pub fn query(mut out: [u8], id: u16, name: Name, kind: QueryType) -> u64 fails { Error } {
+ let wire = name.wire()
+ if out.len() < 16+wire.len() { fail Error.NoSpace }
+ for i in 0..12 { out[i] = 0 }
+ std.bytes.store_u16_be_slice(mut out,0,id); std.bytes.store_u16_be_slice(mut out,2,0x0100); std.bytes.store_u16_be_slice(mut out,4,1)
+ for i in 0..wire.len() { out[12+i] = wire[i] }
+ let p = 12+wire.len()
+ std.bytes.store_u16_be_slice(mut out,p,qcode(kind)); std.bytes.store_u16_be_slice(mut out,p+2,1)
+ p+4
+}

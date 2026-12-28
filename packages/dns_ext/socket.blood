@@ -1,0 +1,50 @@
+namespace blood_dns_ext
+
+priv fn ready(fd: i32, events: u16, deadline: u64) needs { Linux, std.Unsafe } fails { Error } {
+ let p = alloc(8)?
+ defer Linux.free(p)
+ std.ffi.MutPtr.from_raw<i32>(p).write(fd)
+ std.ffi.MutPtr.from_raw<u16>(p+4).write(events)
+ loop {
+  let now = std.perf.now_ns()
+  if deadline <= now { fail Error.Timeout }
+  let left = deadline-now
+  let ms = if left > 2147483647000000 { 2147483647u64 } else { (left+999999)/1000000 }
+  let n = Linux.call(7,p,1,ms,0,0,0)
+  if n > 0 {
+   if (std.ffi.Ptr.from_raw<u16>(p+6).read() & 32) != 0 { fail Error.Closed }
+   return
+  }
+  if n < 0 && errno() != 4 { fail os_error() }
+ }
+}
+priv fn open_socket(server: Server, tcp: bool, deadline: u64) -> i32
+ needs { Linux, std.Unsafe } fails { Error } {
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let p = alloc(136)?
+ defer Linux.free(p)
+ let (family,size) = address(p,server)
+ let kind = if tcp { 0x80801u64 } else { 0x80802u64 }
+ let raw = Linux.call(41,family,kind,0,0,0,0)
+ if raw < 0 { fail os_error() }
+ let fd = raw.to_i32()
+ let n = Linux.call(42,fd.to_u64(),p,size.to_u64(),0,0,0)
+ if n < 0 {
+  let code = errno()
+  if code != 115 && code != 4 {
+   let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0); fail Error.Os { code }
+  }
+  match try ready(fd,4,deadline) {
+   .Err(e) => { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0); fail e },
+   .Ok(_) => (),
+  }
+  std.ffi.MutPtr.from_raw<u32>(p).write(0)
+  std.ffi.MutPtr.from_raw<u32>(p+4).write(4)
+  if Linux.call(55,fd.to_u64(),1,4,p,p+4,0) < 0 {
+   let e = os_error(); let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0); fail e
+  }
+  let code = std.ffi.Ptr.from_raw<i32>(p).read()
+  if code != 0 { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0); fail Error.Os { code } }
+ }
+ fd
+}

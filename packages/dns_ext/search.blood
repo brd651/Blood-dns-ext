@@ -1,0 +1,74 @@
+namespace blood_dns_ext
+
+/// Optional search suffixes. Explicit Name-based lookups remain absolute.
+pub struct Search { priv suffixes: Vec<Name>, priv ndots: u32 }
+pub fn Search.new(suffixes: [Name], ndots: u32) -> Search fails { Error } {
+ if suffixes.len() > 6 || ndots > 15 { fail Error.Invalid }
+ let list: Vec<Name> = []
+ for n in suffixes { list.push(n) }
+ Search { suffixes: list, ndots }
+}
+pub fn Config.search(data: [u8]) -> Search fails { Error } {
+ if data.len() > 65536 { fail Error.TooLarge }
+ let suffixes: Vec<Name> = []
+ let ndots = 1u32
+ let p = 0u64
+ while p < data.len() {
+  let end = p
+  while end < data.len() && data[end] != 10 { end += 1 }
+  let line = data[p..end]
+  let (a,b) = token(line,0)
+  if std.bytes.eq(line[a..b],b"search") || std.bytes.eq(line[a..b],b"domain") {
+   suffixes = []
+   let pos = b
+   loop {
+    let (c,d) = token(line,pos)
+    if c == d { break }
+    if suffixes.len() >= 6 { fail Error.TooLarge }
+    suffixes.push(Name.parse(line[c..d])?)
+    pos = d
+   }
+  } else if std.bytes.eq(line[a..b],b"options") {
+   let pos = b
+   loop {
+    let (c,d) = token(line,pos)
+    if c == d { break }
+    if d-c >= 7 && std.bytes.eq(line[c..c+6],b"ndots:") {
+     let value = 0u32
+     for j in c+6..d {
+      if line[j] < 48 || line[j] > 57 || value > 15 { fail Error.Invalid }
+      value = value*10+(line[j]-48).to_u32()
+     }
+     if value > 15 { fail Error.Invalid }
+     ndots = value
+    }
+    pos = d
+   }
+  }
+  if end == data.len() { break }
+  p = end+1
+ }
+ Search { suffixes, ndots }
+}
+pub fn Search.count(s: Search) -> u64 { s.suffixes.len() }
+/// Return candidate names in resolver order. A trailing dot disables search.
+pub fn Search.candidates(s: Search, text: [u8]) -> Vec<Name> fails { Error } {
+ let original = Name.parse(text)?
+ let out: Vec<Name> = []
+ if text[text.len()-1] == 46 { out.push(original); return out }
+ let dots = 0u32
+ for c in text { if c == 46 { dots += 1 } }
+ let first = dots >= s.ndots
+ if first { out.push(original) }
+ for suffix in s.suffixes {
+  let a = original.wire()
+  let b = suffix.wire()
+  if a.len()-1+b.len() > 255 { continue }
+  let joined = [0u8;255]
+  for i in 0..a.len()-1 { joined[i] = a[i] }
+  for i in 0..b.len() { joined[a.len()-1+i] = b[i] }
+  out.push(Name { bytes: joined, len: a.len()-1+b.len() })
+ }
+ if !first { out.push(original) }
+ out
+}

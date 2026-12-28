@@ -1,0 +1,102 @@
+namespace blood_dns_ext
+
+test "policy cache isolates generations and does not cache empty answers" {
+ let c = PolicyCache.new(4,60,1)?
+ let n = Name.parse(b"cache.test")?
+ assert c.get_at(n,.A,1,0).is_none()
+ assert !c.put_negative_at(n,.A,2,.NameMissing,20,0)
+ assert c.put_negative_at(n,.A,1,.NameMissing,20,0)
+ assert c.get_at(n,.A,1,19000000000) is .Some(_)
+ assert c.get_at(n,.A,2,19000000000).is_none()
+ assert c.get_at(n,.A,1,20000000000).is_none()
+}
+
+test "temporary backoff expires separately from negative answers" {
+ let cache = PolicyCache.new(2,60,1)?
+ let name = Name.parse(b"temporary.test")?
+ assert cache.backoff(name,.A,1,.Timeout,100)
+ assert cache.failure(name,.A,1,100) is .Some(.Timeout)
+ assert cache.failure(name,.A,1,1000000100).is_none()
+ assert cache.failure(name,.A,2,100).is_none()
+ assert cache.get_at(name,.A,1,0).is_none()
+ assert !cache.backoff(name,.A,1,.Response { code: 3 },100)
+ assert !cache.backoff(name,.A,1,.Protocol,100)
+ assert cache.backoff(name,.Aaaa,1,.Response { code: 2 },100)
+}
+
+test "DN01 TTL high bit normalization and zero refresh" {
+ let name = Name.parse(b"ttl.test")?
+ let packet = [0u8;128]
+ let n = query(mut packet,321,name,.A)?
+ packet[2] = 129; packet[3] = 128; packet[7] = 1
+ let rr = [192u8,12,0,1,0,1,0,0,0,1,0,4,127,0,0,1]
+ for i in 0..rr.len() { packet[n+i] = rr[i] }
+ for (hi,lo,expected) in [(0u8,0u8,0u32),(0u8,1u8,1u32),(127u8,255u8,2147483647u32),
+  (128u8,0u8,0u32),(255u8,255u8,0u32)] {
+  packet[n+6] = hi; packet[n+7] = if hi == 127 || hi == 255 { 255 } else { 0 }
+  packet[n+8] = if hi == 127 || hi == 255 { 255 } else { 0 }
+  packet[n+9] = lo
+  let a = response(packet[0..n+rr.len()],321,name,.A)?
+  assert a.ttl == expected
+ }
+ packet[n+6] = 0; packet[n+7] = 0; packet[n+8] = 0; packet[n+9] = 5
+ let positive = response(packet[0..n+rr.len()],321,name,.A)?
+ let cache = PolicyCache.new(4,60,1)?
+ assert cache.put_positive_at(name,.A,1,positive,15000000000,10000000000)
+ packet[n+6] = 128
+ let zero = response(packet[0..n+rr.len()],321,name,.A)?
+ assert !cache.put_positive_at(name,.A,1,zero,10000000000,10000000000)
+ assert cache.get_at(name,.A,1,10000000001).is_none()
+}
+
+test "DN02 DN04 negative scope and absolute expiry" {
+ let name = Name.parse(b"missing.test")?
+ let cache = PolicyCache.new(8,60,1)?
+ assert cache.put_negative_at(name,.A,1,.NameMissing,5,10500000000)
+ assert cache.get_at(name,.Aaaa,1,14999999999) is .Some(.Negative { reason: .NameMissing, .. })
+ assert cache.get_at(name,.A,1,15500000000).is_none()
+ assert cache.get_at(name,.Aaaa,1,15500000000).is_none()
+ assert cache.put_negative_at(name,.A,1,.TypeMissing,5,10500000000)
+ assert cache.get_at(name,.Aaaa,1,11000000000).is_none()
+ assert cache.get_at(name,.A,2,11000000000).is_none()
+ assert cache.put_negative_at(name,.A,1,.TypeMissing,5,10500000000)
+ assert cache.get_at(name,.A,1,15500000000).is_none()
+}
+
+test "DN04 delayed publication cannot refresh or replace newer data" {
+ let name = Name.parse(b"clock.test")?
+ let packet = [0u8;128]
+ let n = query(mut packet,7,name,.A)?
+ packet[2] = 129; packet[3] = 128; packet[7] = 1
+ let rr = [192u8,12,0,1,0,1,0,0,0,5,0,4,127,0,0,1]
+ for i in 0..rr.len() { packet[n+i] = rr[i] }
+ let a = response(packet[0..n+rr.len()],7,name,.A)?
+ let cache = PolicyCache.new(4,60,1)?
+ assert cache.put_positive_at(name,.A,1,a,15000000000,10000000000)
+ assert cache.put_positive_at(name,.A,1,a,25000000000,20000000000)
+ assert !cache.put_positive_at(name,.A,1,a,15000000000,10000000000)
+ assert cache.get_at(name,.A,1,24999999999) is .Some(_)
+ assert cache.get_at(name,.A,1,25000000000).is_none()
+}
+
+test "zero TTL tombstones prevent delayed positive and NXDOMAIN resurrection" {
+ let name = Name.parse(b"retired.test")?
+ let packet = [0u8;128]
+ let n = query(mut packet,7,name,.A)?
+ packet[2] = 129; packet[3] = 128; packet[7] = 1
+ let rr = [192u8,12,0,1,0,1,0,0,0,60,0,4,127,0,0,1]
+ for i in 0..rr.len() { packet[n+i] = rr[i] }
+ let a = response(packet[0..n+rr.len()],7,name,.A)?
+ let cache = PolicyCache.new(4,60,1)?
+ assert cache.put_positive_at(name,.A,1,a,70000000000,10000000000)
+ assert !cache.put_negative_at(name,.A,1,.NameMissing,0,20000000000)
+ assert !cache.put_positive_at(name,.A,1,a,70000000000,10000000000)
+ assert cache.get_at(name,.A,1,21000000000).is_none()
+ assert cache.get_at(name,.Aaaa,1,21000000000).is_none()
+ assert !cache.put_negative_at(name,.Aaaa,1,.NameMissing,60,10000000000)
+ packet[n+9] = 0
+ let zero = response(packet[0..n+rr.len()],7,name,.A)?
+ assert !cache.put_positive_at(name,.A,1,zero,90000000000,30000000000)
+ assert !cache.put_positive_at(name,.A,1,a,70000000000,10000000000)
+ assert cache.get_at(name,.A,1,31000000000).is_none()
+}

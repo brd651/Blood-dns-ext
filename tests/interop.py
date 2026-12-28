@@ -45,7 +45,7 @@ def negative(code, zone=b"\x04test\0"):
 
 source = r'''
 test "independent cross-reply aliases and response deduplication" {
- provide { Linux, std.Unsafe } {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
   let server = Server.V4 { ip: 0x7f000001, port: PORT }
   let resolver = Resolver.new([server],1,2000000000)?
   let name = Name.parse(b"example.test")?
@@ -100,7 +100,7 @@ with socket.socket(type=socket.SOCK_DGRAM) as sock:
     sock.settimeout(120)
     done = threading.Event()
     threading.Thread(target=respond, args=(sock,), daemon=True).start()
-    run_fixtures(source.replace("PORT", str(sock.getsockname()[1])), "blood_dns")
+    run_fixtures(source.replace("PORT", str(sock.getsockname()[1])), "blood_dns_ext")
     assert done.wait(5)
 print("PASS loopback UDP aliases, duplicate records, ID filtering, cycles and negative SOA lifetimes")
 
@@ -205,7 +205,7 @@ class ScriptedPeer:
 
 scripted_source = r'''
 priv fn exercise_host(server: Server, text: [u8], policy: HostPolicy) -> HostOutcome
- needs { Linux, std.Unsafe } fails { Error } {
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
  let resolver = Resolver.new([server],1,100000000)?
  let coordinator = ResolverCoordinator.new(8,128)?
  let name = Name.parse(text)?
@@ -224,7 +224,7 @@ priv fn exercise_host(server: Server, text: [u8], policy: HostPolicy) -> HostOut
  done
 }
 test "scripted peer exercises partial strict and alias family lookups" {
- provide { Linux, std.Unsafe } {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
   let server = Server.V4 { ip: 0x7f000001, port: PORT }
   let partial = exercise_host(server,b"slow.test",.Partial)?
   assert partial is .Resolved { host: h } && h.ipv4 is .Found { .. } && h.ipv6 is .Failed { .. }
@@ -235,7 +235,7 @@ test "scripted peer exercises partial strict and alias family lookups" {
  }
 }
 test "scripted peer matches question before TCP fallback and serves split TCP" {
- provide { Linux, std.Unsafe } {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
   let server = Server.V4 { ip: 0x7f000001, port: PORT }
   let until = std.perf.now_ns()+3000000000
   let wrong = resolve(server,Name.parse(b"wrongtc.test")?,.A,until)?
@@ -250,7 +250,7 @@ test "scripted peer matches question before TCP fallback and serves split TCP" {
  }
 }
 test "scripted peer caches NX across families and NODATA only by type" {
- provide { Linux, std.Unsafe } {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
   let servers: Vec<Server> = []
   servers.push(.V4 { ip: 0x7f000001, port: PORT })
   let options = ConfigOptions { use_files: false, attempts: 1, slice_ns: 1000000000, overrides: servers }
@@ -270,7 +270,7 @@ test "scripted peer caches NX across families and NODATA only by type" {
 peer = ScriptedPeer()
 peer.thread.start()
 try:
-    run_fixtures(scripted_source.replace("PORT", str(peer.udp.getsockname()[1])), "blood_dns")
+    run_fixtures(scripted_source.replace("PORT", str(peer.udp.getsockname()[1])), "blood_dns_ext")
 finally:
     peer.close()
 assert not peer.errors, peer.errors
@@ -302,7 +302,7 @@ class EdnsPeer(ScriptedPeer):
 
 edns_source = r'''
 test "EDNS opt in with bounded response and TCP fallback" {
- provide { Linux, std.Unsafe } {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
   let server = Server.V4 { ip: 0x7f000001, port: PORT }
   let profile = EdnsProfile.new(1232)?
   let until = std.perf.now_ns()+3000000000
@@ -319,7 +319,7 @@ test "EDNS opt in with bounded response and TCP fallback" {
 edns = EdnsPeer()
 edns.thread.start()
 try:
-    run_fixtures(edns_source.replace("PORT", str(edns.udp.getsockname()[1])), "blood_dns")
+    run_fixtures(edns_source.replace("PORT", str(edns.udp.getsockname()[1])), "blood_dns_ext")
 finally:
     edns.close()
 assert not edns.errors, edns.errors

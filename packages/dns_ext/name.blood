@@ -1,0 +1,69 @@
+namespace blood_dns_ext
+
+/// Canonical DNS wire name, case folded for comparisons.
+@derive(Copy)
+pub struct Name { priv bytes: [u8;255], priv len: u64 }
+pub fn Name.parse(text: [u8]) -> Name fails { Error } {
+ if text.len() == 0 || text.len() > 254 { fail Error.Invalid }
+ let bytes = [0u8;255]
+ if text.len() == 1 && text[0] == 46 { return Name { bytes, len: 1 } }
+ let p = 0u64
+ let out = 0u64
+ while p < text.len() {
+  let label = out
+  if out >= 254 { fail Error.TooLarge }
+  out += 1
+  let start = p
+  while p < text.len() && text[p] != 46 {
+   let c = text[p]
+   if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) || c == 45 || c == 95) { fail Error.Invalid }
+   if p-start >= 63 || out >= 254 { fail Error.Invalid }
+   bytes[out] = std.text.ascii_lower(c)
+   out += 1; p += 1
+  }
+  if p == start { fail Error.Invalid }
+  bytes[label] = (p-start).to_u8()
+  if p < text.len() { p += 1 }
+ }
+ Name { bytes, len: out+1 }
+}
+pub fn Name.wire(n: Name) -> [u8] from { n } { n.bytes[0..n.len] }
+pub fn Name.same(n: Name, other: Name) -> bool { std.bytes.eq(n.wire(),other.wire()) }
+/// Decode a possibly compressed name. next is the position after the original encoding.
+/// Pointer chains are limited and must point backward.
+priv fn decode_name(data: [u8], start: u64) -> (Name,u64) fails { Error } {
+ let bytes = [0u8;255]
+ let p = start
+ let next = 0u64
+ let jumped = false
+ let out = 0u64
+ let steps = 0u64
+ loop {
+  if p >= data.len() { fail Error.Incomplete }
+  steps += 1
+  if steps > 128 { fail Error.Protocol }
+  let size = data[p].to_u64()
+  if (size & 0xc0) == 0xc0 {
+   if data.len()-p < 2 { fail Error.Incomplete }
+   let target = ((size & 63) << 8) | data[p+1].to_u64()
+   if target >= p { fail Error.Protocol }
+   if !jumped { next = p+2; jumped = true }
+   p = target
+   continue
+  }
+  if size > 63 { fail Error.Protocol }
+  if size == 0 {
+   if out >= 255 { fail Error.TooLarge }
+   if !jumped { next = p+1 }
+   return (Name { bytes, len: out+1 },next)
+  }
+  if size+1 > data.len()-p { fail Error.Incomplete }
+  if out >= 254 || size > 254-out-1 { fail Error.TooLarge }
+  bytes[out] = size.to_u8()
+  out += 1; p += 1
+  for i in 0..size { bytes[out+i] = std.text.ascii_lower(data[p+i]) }
+  out += size; p += size
+ }
+ (Name { bytes, len: 1 },0)
+}

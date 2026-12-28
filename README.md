@@ -1,15 +1,10 @@
-# Blood DNS 1.3.0
+# Blood-dns-ext
 
-Normalize TTLs, expire results from receipt, reject mismatched questions
-before TCP fallback and scope negative answers to validated names or types.
-Add coordinated dual-family lookups, bounded discovery queries, literal
-and search handling and an explicit EDNS(0) profile.
+**DNS wire resolution and coordination** for Linux x86-64 with Blood 0.0.25.
 
-Callers constructing `ClassifiedAnswer` literals must supply `proof: .None`
-when no validated negative proof is available. Use `HostLookup` for
-concurrent families and the nanosecond cache for precise expiry. The
-synchronous convenience path shares its deadline between sequential
-families.
+Use `std.sys.Dns.resolve` for ordinary system lookup. This extension exposes typed DNS replies, TTL and SOA evidence, opt-in EDNS, discovery records, bounded retries and separate cancellation for callers sharing a lookup.
+
+Start with the [example](examples/dns/main.blood) or the [feature contracts and migration guide](docs/features.md). The 2.0 namespace is `blood_dns_ext`.
 
 [Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
 
@@ -20,10 +15,10 @@ checkout. Set BLOOD and BLOOD_CC when the tools are outside PATH.
 
 ## Resolver
 
-Import `blood_dns`. Parse a name with `Name.parse`. Construct a
+Import `blood_dns_ext`. Parse a name with `Name.parse`. Construct a
 `Resolver.new` with up to eight explicit servers, one to four attempts and
-a per-attempt time budget in nanoseconds. Provide `blood_dns.Linux` and
-`std.Unsafe` for `lookup` or `addresses`. Pass an absolute
+a per-attempt time budget in nanoseconds. Provide `blood_dns_ext.Linux`,
+`std.sys.Random.Live` and `std.Unsafe` for `lookup` or `addresses`. Pass an absolute
 `std.perf.now_ns()` deadline. The resolver retries across servers within
 that deadline. A truncated UDP response retries over TCP against the same
 server. `addresses` follows aliases across replies with a bounded hop count.
@@ -41,7 +36,8 @@ steps. DNSSEC, encrypted DNS and authoritative service are outside scope.
 IPv4 and hexadecimal IPv6 nameservers. Unsupported directives are counted. `Config.resolver`
 constructs a resolver. `hosts_lookup` accepts hosts-file bytes with IPv4
 and hexadecimal IPv6 addresses and aliases. File access and precedence are controlled by the
-caller. Scoped IPv6 and embedded IPv4 notation are not implemented.
+caller. Embedded IPv4 notation follows Blood’s IPv6 parser. Use `parse_literal`
+to retain numeric scope IDs separately from hosts and resolver file entries.
 
 Explicit Name-based lookups are absolute. Opt into search expansion with
 `Config.search` and `Search.candidates`. Search honors up to six suffixes,
@@ -49,11 +45,13 @@ Explicit Name-based lookups are absolute. Opt into search expansion with
 The last search or domain directive wins. Callers can try the returned
 candidates under one deadline. Other resolver options are ignored.
 
-`Cache` stores positive answers with bounded TTL. `NegativeCache` stores
-explicitly confirmed negative results by name and type. Supply the
-SOA-derived lifetime for authoritative negative answers only. The
-`negative_ttl` helper validates the question and enclosing authority SOA. Do not cache
-timeouts or temporary failures. Both caches take monotonic seconds.
+`PolicyCache` tracks positive answers and SOA-proven negatives within a
+configuration generation. Read expiry in monotonic nanoseconds. Zero TTL
+invalidates a prior answer. Temporary failures follow a separate backoff.
+
+Wire queries use `std.sys.Random` to generate the transaction ID. Provide
+`std.sys.Random.Live` at the application entry point and grant `.Random`.
+Parsing a captured reply requires no entropy service.
 
 ## Shared work
 
@@ -87,10 +85,8 @@ is single-owner and the application drives readiness and cancellation.
 
 ## Cache and sharing statistics
 
-Use `Cache.lookup` and `NegativeCache.lookup` to count hits and misses.
-Their `stats` methods return cumulative counters. Existing `get` calls
-remain uncounted. Use `invalidate` with a name and query type to expire the
-matching entry. Refresh by calling `put` with a new validated result.
+`PolicyCache.lookup_at` counts hits and misses for the active generation.
+`get_at` leaves the counters unchanged. Use `stats` to read the totals.
 
 `Flights.stats` counts joins to existing work and successful cancellations.
 Use `cancel` to release a subscription while incrementing the cancellation
@@ -98,21 +94,21 @@ counter. Cancelling an owner publishes Closed to remaining waiters.
 
 ## Runtime readiness
 
-The [blood_dns_runtime adapter](adapters/runtime/) registers an existing
+The [blood_dns_ext_runtime adapter](adapters/runtime/) registers an existing
 session with a `brt_events.Poller`. Pass the matching event and session
 to `Interest.receive`. Detach from the same poller before closing the
 session. The owner still enforces the deadline and drives cancellation.
 
 ## Release checks
 
-Run `make qualify` to build and check the 1.3.0 artifacts. See the
+Run `make qualify` to build and check the 2.0.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[API snapshot](docs/api-1.3.txt) records the package grants and declarations.
+[API snapshot](docs/api-2.0.txt) records the package grants and declarations.
 
 ## Coordinated resolution
 
-The additive 1.2 API exposes `Resolver.resolve_host` with separate `FamilyResult`
+`Resolver.resolve_host` returns separate `FamilyResult`
 values, monotonic nanosecond expiry and a caller-supplied configuration generation.
 `ConfigOptions` and `load_config` opt into bounded Linux configuration reads.
 `reload_config` constructs a new snapshot without changing the old one on failure.
@@ -157,8 +153,7 @@ Decoded RR TTLs with the high bit set are treated as zero. A validated
 zero-lifetime replacement retires the previous cache entry. Use the
 nanosecond `PolicyCache.get_at`, `put_positive_at` and `put_negative_at` APIs
 for exact monotonic expiry. Publication retains the receipt timestamp and
-cannot extend an older result. The older second-based APIs remain available
-for existing consumers and use a separate cache.
+cannot extend an older result.
 
 Validated NXDOMAIN applies to the terminal name across A and AAAA. NODATA
 remains type-specific. `negative_proof` follows bounded unambiguous CNAMEs
@@ -187,5 +182,5 @@ with version zero, zero flags and no options. Ordinary resolution defaults
 remain unchanged. Responses are bounded to 16 KiB over TCP. A matching
 truncated or oversized UDP reply triggers one same-server TCP exchange under
 the original deadline. Responses without OPT are accepted as ordinary DNS.
-Duplicate OPT, nonzero EDNS version, flags, extended RCODE or option data
-are rejected. There is no automatic downgrade or unchecked retry.
+Duplicate OPT, nonzero EDNS version, unsupported flags, extended RCODE or
+truncated options are rejected. Unknown options with valid lengths are skipped. There is no automatic downgrade or unchecked retry.

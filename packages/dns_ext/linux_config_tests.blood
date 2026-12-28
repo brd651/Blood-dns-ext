@@ -1,0 +1,11 @@
+namespace blood_dns_ext
+
+test "configuration overrides work without opening system files" {
+ let servers: Vec<Server> = []
+ servers.push(.V4 { ip: 0x7f000001, port: 53 })
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
+  let options = ConfigOptions { use_files: false, attempts: 1, slice_ns: 1000000, overrides: servers }
+  let snapshot = load_config(options,1)?
+  assert snapshot.generation == 1
+ }
+}

@@ -1,0 +1,15 @@
+namespace blood_dns_ext
+
+test "DN06 numeric literals retain scope and embedded IPv4" {
+ assert parse_literal(b"127.0.0.1") is .Some(LiteralAddress { address: .V4 { addr: 0x7f000001 }, scope: 0 })
+ assert parse_literal(b"fe80::1%3") is .Some(LiteralAddress { scope: 3, .. })
+ assert parse_literal(b"::ffff:192.0.2.1") is .Some(LiteralAddress { address: .V6 { hi: 0, lo: 0xffffc0000201 }, .. })
+ assert parse_literal(b"fe80::1%bad").is_none()
+}
+
+test "literal addresses use the standard grammar and retain numeric IPv6 zones" {
+    assert parse_literal(b"192.000.2.10").is_none()
+    assert parse_literal(b"fe80::1%4294967295") is .Some(LiteralAddress { scope: 4294967295, .. })
+    assert parse_literal(b"fe80::1%4294967296").is_none()
+    assert parse_literal(b"192.0.2.1%1").is_none()
+}

@@ -1,0 +1,36 @@
+namespace blood_dns_ext
+
+// Address grammar is owned by std.sys. The extension carries the numeric zone separately.
+priv fn ipv4(bytes: [u8]) -> Option<u32> {
+    let .Ok(address) = try std.sys.Ipv4Addr.parse_bytes(bytes) else { return .None }
+    .Some(address.bits())
+}
+
+priv fn ipv6(bytes: [u8]) -> Option<Ip> {
+    let .Ok(address) = try std.sys.Ipv6Addr.parse_bytes(bytes) else { return .None }
+    let octets = address.octets()
+    .Some(.V6 { hi: std.bytes.load_u64_be(octets,0), lo: std.bytes.load_u64_be(octets,8) })
+}
+
+pub struct LiteralAddress { pub address: Ip, pub scope: u32 }
+/// Parse IPv4, IPv6, embedded IPv4 and numeric IPv6 scope IDs.
+pub fn parse_literal(text: [u8]) -> Option<LiteralAddress> {
+ if text.len() == 0 || text.len() > 64 { return .None }
+ if ipv4(text) is .Some(ip) { return .Some(LiteralAddress { address: .V4 { addr: ip }, scope: 0 }) }
+ let end = text.len()
+ let scope = 0u32
+ let pos = 0u64
+ while pos < end && text[pos] != 37 { pos += 1 }
+ if pos < end {
+  if pos+1 == end { return .None }
+  for i in pos+1..end {
+   if text[i] < 48 || text[i] > 57 || scope > 429496729 { return .None }
+   let digit = (text[i]-48).to_u32()
+   if scope == 429496729 && digit > 5 { return .None }
+   scope = scope*10+digit
+  }
+  end = pos
+ }
+ if ipv6(text[0..end]) is .Some(ip) { return .Some(LiteralAddress { address: ip, scope }) }
+ .None
+}

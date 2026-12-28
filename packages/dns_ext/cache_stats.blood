@@ -1,0 +1,14 @@
+namespace blood_dns_ext
+
+pub struct CacheStats { pub hits: u64, pub misses: u64 }
+pub fn PolicyCache.stats(c: PolicyCache) -> CacheStats { CacheStats { hits: c.hits, misses: c.misses } }
+
+/// Record hit or miss statistics for a lookup in the active configuration.
+pub fn PolicyCache.lookup_at(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, now_ns: u64) -> Option<TimedHit> {
+ let result = c.get_at(name,kind,generation,now_ns)
+ if generation != c.generation { return result }
+ if result.is_some() {
+  if c.hits < std.u64.MAX { c.hits += 1 }
+ } else if c.misses < std.u64.MAX { c.misses += 1 }
+ result
+}

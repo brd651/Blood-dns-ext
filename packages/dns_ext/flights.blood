@@ -1,0 +1,80 @@
+namespace blood_dns_ext
+
+/// Single-owner coordinator. Each admission gets a distinct ticket.
+@derive(Copy)
+pub struct Ticket { priv instance: u64, priv slot: u64, priv generation: u64, priv subscriber: u64 }
+pub enum Admission { Owner { ticket: Ticket }, Waiter { ticket: Ticket } }
+priv struct Flight {
+ priv name: Name, priv kind: QueryType, priv generation: u64, priv owner: u64,
+ priv subscribers: Vec<u64>, priv result: Option<Answers>, priv error: Option<Error>, priv done: bool,
+}
+pub struct Flights { priv slots: Vec<Flight>, priv capacity: u64, priv generation: u64, priv instance: u64, priv sequence: u64, priv shared: u64, priv cancelled: u64 }
+pub fn Flights.new(capacity: u64) -> Flights fails { Error } {
+ if capacity == 0 || capacity > 1024 { fail Error.Invalid }
+ Flights { slots: [], capacity, generation: 0, instance: std.sync.next_unique_id(), sequence: 0, shared: 0, cancelled: 0 }
+}
+pub fn Flights.join(mut f: Flights, name: Name, kind: QueryType) -> Admission fails { Error } {
+ if f.sequence == std.u64.MAX { fail Error.NoSpace }
+ f.sequence += 1
+ let id = f.sequence
+ for i in 0..f.slots.len() {
+  let s = f.slots[i].clone()
+  if s.subscribers.len() > 0 && !s.done && s.name.same(name) && qcode(s.kind) == qcode(kind) {
+   if s.subscribers.len() >= 1024 { fail Error.TooLarge }
+   f.shared = if f.shared == std.u64.MAX { f.shared } else { f.shared+1 }
+   f.slots[i].subscribers.push(id)
+   return .Waiter { ticket: Ticket { instance: f.instance, slot: i, generation: s.generation, subscriber: id } }
+  }
+ }
+ let i = 0u64
+ while i < f.slots.len() && f.slots[i].subscribers.len() != 0 { i += 1 }
+ if i >= f.capacity || f.generation == std.u64.MAX { fail Error.NoSpace }
+ f.generation += 1
+ let subscribers: Vec<u64> = []
+ subscribers.push(id)
+ let flight = Flight { name, kind, generation: f.generation, owner: id, subscribers, result: .None, error: .None, done: false }
+ if i == f.slots.len() { f.slots.push(flight) } else { f.slots[i] = flight }
+ .Owner { ticket: Ticket { instance: f.instance, slot: i, generation: f.generation, subscriber: id } }
+}
+priv fn active(f: Flights, t: Ticket) -> bool {
+ if t.instance != f.instance || t.slot >= f.slots.len() || f.slots[t.slot].generation != t.generation { return false }
+ for id in f.slots[t.slot].subscribers { if id == t.subscriber { return true } }
+ false
+}
+pub fn Flights.complete(mut f: Flights, t: Ticket, result: Option<Answers>, error: Option<Error>) -> bool {
+ if !active(f,t) || f.slots[t.slot].owner != t.subscriber || f.slots[t.slot].done ||
+    result.is_some() == error.is_some() { return false }
+ f.slots[t.slot].result = result.clone()
+ f.slots[t.slot].error = error.clone()
+ f.slots[t.slot].done = true
+ true
+}
+pub fn Flights.poll(f: Flights, t: Ticket) -> Option<(Option<Answers>,Option<Error>)> {
+ if !active(f,t) || !f.slots[t.slot].done { return .None }
+ .Some((f.slots[t.slot].result.clone(),f.slots[t.slot].error.clone()))
+}
+/// Release one subscription. An owner leaving before completion publishes
+/// Closed to remaining waiters, preventing an abandoned flight from hanging.
+pub fn Flights.release(mut f: Flights, t: Ticket) -> bool {
+ if !active(f,t) { return false }
+ let s = f.slots[t.slot].clone()
+ if s.owner == t.subscriber && !s.done {
+  f.slots[t.slot].error = .Some(.Closed)
+  f.slots[t.slot].done = true
+ }
+ // Replace the removed ID with the last ID using a fresh bounded vector.
+ let remaining: Vec<u64> = []
+ for id in s.subscribers { if id != t.subscriber { remaining.push(id) } }
+ f.slots[t.slot].subscribers = remaining
+ true
+}
+
+pub struct FlightStats { pub shared: u64, pub cancelled: u64 }
+pub fn Flights.stats(f: Flights) -> FlightStats { FlightStats { shared: f.shared, cancelled: f.cancelled } }
+/// Cancel one subscription. Other subscribers remain active unless the owner
+/// cancels, in which case they receive Closed.
+pub fn Flights.cancel(mut f: Flights, t: Ticket) -> bool {
+ if !f.release(t) { return false }
+ f.cancelled = if f.cancelled == std.u64.MAX { f.cancelled } else { f.cancelled+1 }
+ true
+}

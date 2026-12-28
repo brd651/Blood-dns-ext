@@ -1,0 +1,20 @@
+namespace blood_dns_ext
+
+test "DN06 SRV and TXT discovery preserve bounded data and TTL" {
+ let name = Name.parse(b"_svc._tcp.test")?
+ let packet = [0u8;256]
+ let n = query(mut packet,42,name,.A)?
+ std.bytes.store_u16_be_slice(mut packet,n-4,33)
+ packet[2] = 129; packet[3] = 128; packet[7] = 1
+ let srv = [192u8,12,0,33,0,1,0,0,0,30,0,8,0,1,0,2,1,187,192,12]
+ for i in 0..srv.len() { packet[n+i] = srv[i] }
+ let result = discovery_parse(packet[0..n+srv.len()],42,name,.Srv,100)?
+ assert result.records.len() == 1 && result.expires_at_ns == 30000000100
+ std.bytes.store_u16_be_slice(mut packet,n-4,16)
+ let txt = [192u8,12,0,16,0,1,0,0,0,5,0,4,1,65,1,66]
+ for i in 0..txt.len() { packet[n+i] = txt[i] }
+ let result2 = discovery_parse(packet[0..n+txt.len()],42,name,.Txt,100)?
+ assert result2.records.len() == 1 && result2.expires_at_ns == 5000000100
+ packet[n+12] = 250
+ assert (try discovery_parse(packet[0..n+txt.len()],42,name,.Txt,100)).is_err()
+}

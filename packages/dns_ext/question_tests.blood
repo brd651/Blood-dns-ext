@@ -1,0 +1,13 @@
+namespace blood_dns_ext
+
+test "DN03 question matching precedes truncation" {
+ let name = Name.parse(b"one.test")?
+ let other = Name.parse(b"two.test")?
+ let packet = [0u8;128]
+ let n = query(mut packet,123,other,.A)?
+ packet[2] = 131
+ assert (try response(packet[0..n],123,name,.A)) is .Err(.Protocol)
+ assert !match_question(packet[0..n],123,name,.A)
+ assert match_question(packet[0..n],123,other,.A)
+ assert !match_question(packet[0..n-1],123,other,.A)
+}

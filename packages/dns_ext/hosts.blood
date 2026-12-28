@@ -1,0 +1,29 @@
+namespace blood_dns_ext
+
+/// Lookup a name in caller-provided hosts-file bytes. IPv4 entries and aliases
+/// are supported. The caller controls file access and configuration precedence.
+pub fn hosts_lookup(data: [u8], name: Name) -> Option<Ip> {
+ if data.len() > 65536 { return .None }
+ let p = 0u64
+ while p < data.len() {
+  let end = p
+  while end < data.len() && data[end] != 10 { end += 1 }
+  let line = data[p..end]
+  let (a,b) = token(line,0)
+  let address: Option<Ip> = if ipv4(line[a..b]) is .Some(ip) { .Some(.V4 { addr: ip }) } else { ipv6(line[a..b]) }
+  if address is .Some(ip) {
+   let cursor = b
+   loop {
+    let (c,d) = token(line,cursor)
+    if c == d { break }
+    if (try Name.parse(line[c..d])) is .Ok(n) {
+     if n.same(name) { return .Some(ip) }
+    }
+    cursor = d
+   }
+  }
+  if end == data.len() { break }
+  p = end+1
+ }
+ .None
+}

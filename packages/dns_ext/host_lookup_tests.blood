@@ -1,0 +1,15 @@
+namespace blood_dns_ext
+
+test "DN05 host lookup starts both families independently" {
+ provide { std.sys.Random.Live, Linux, std.Unsafe } {
+  let resolver = Resolver.new([Server.V4 { ip: 0x7f000001, port: 53 }],1,1000000000)?
+  let coordinator = ResolverCoordinator.new(4,128)?
+  let name = Name.parse(b"dual.test")?
+  let until = std.perf.now_ns()+2000000000
+  let host = HostLookup.start(mut coordinator,resolver,name,1,until,.Partial)?
+  assert host.ticket(.A).is_some() && host.ticket(.Aaaa).is_some()
+  assert host.result().is_none()
+  host.close(mut coordinator)
+  coordinator.shutdown()
+ }
+}

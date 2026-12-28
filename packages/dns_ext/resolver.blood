@@ -1,0 +1,73 @@
+namespace blood_dns_ext
+
+/// Resolver configuration bounds both the number of servers and attempts.
+pub struct Resolver {
+ priv servers: Vec<Server>, priv attempts: u32, priv slice_ns: u64,
+ priv queries: u64, priv retries: u64, priv failures: u64,
+}
+pub struct Metrics { pub queries: u64, pub retries: u64, pub failures: u64 }
+pub fn Resolver.new(servers: [Server], attempts: u32, slice_ns: u64) -> Resolver fails { Error } {
+ if servers.len() == 0 || servers.len() > 8 || attempts == 0 || attempts > 4 || slice_ns == 0 { fail Error.Invalid }
+ let list: Vec<Server> = []
+ for s in servers { list.push(s) }
+ Resolver { servers: list, attempts, slice_ns, queries: 0, retries: 0, failures: 0 }
+}
+pub fn Resolver.metrics(r: Resolver) -> Metrics {
+ Metrics { queries: r.queries, retries: r.retries, failures: r.failures }
+}
+pub fn Resolver.lookup(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> Answers
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ answer_of(move r.classified(name,kind,deadline)?)?
+}
+/// Query both address families within one deadline. Each family remains independent.
+pub struct Dual { pub ipv4: Option<Answers>, pub ipv6: Option<Answers> }
+pub fn Resolver.dual(mut r: Resolver, name: Name, deadline: u64) -> Dual
+ needs { Linux, std.Unsafe, std.sys.Random } {
+ Dual { ipv4: (try r.addresses(name,.A,deadline)).ok(), ipv6: (try r.addresses(name,.Aaaa,deadline)).ok() }
+}
+
+/// Follow aliases across replies with a shared deadline and bounded hop count.
+pub fn Resolver.addresses(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> Answers
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ let current = name
+ let seen: Vec<Name> = []
+ let ttl = 0xffffffffu32
+ for _ in 0..16 {
+  for previous in seen { if previous.same(current) { fail Error.Protocol } }
+  seen.push(current)
+  let a = r.lookup(current,kind,deadline)?
+  if a.len() > 0 {
+   if a.ttl < ttl { ttl = a.ttl }
+   return Answers { addresses: a.addresses, ttl, alias: .None }
+  }
+  if a.alias is .Some(next) { if a.ttl < ttl { ttl = a.ttl }; current = next; continue }
+  return a
+ }
+ fail Error.Protocol
+}
+/// Preserve wire-level negative SOA metadata through bounded failover.
+pub fn Resolver.classified(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> ClassifiedAnswer
+ needs { Linux, std.Unsafe, std.sys.Random } fails { Error } {
+ r.queries += 1
+ let last = Error.Timeout
+ let tried = false
+ for _ in 0..r.attempts.to_u64() {
+  for server in r.servers {
+   let now = std.perf.now_ns()
+   if now >= deadline { r.failures += 1; fail Error.Timeout }
+   let until = if deadline-now < r.slice_ns { deadline } else { now+r.slice_ns }
+   if tried { r.retries += 1 }
+   tried = true
+   match try resolve_classified(server,name,kind,until) {
+    .Err(e) => { last = e },
+    .Ok(result) => {
+     if result.error is .Some(.Response { code: 3 }) { r.failures += 1; return result }
+     if result.error.is_none() { return result }
+     if result.error is .Some(e) { last = e }
+    },
+   }
+  }
+ }
+ r.failures += 1
+ fail last
+}

@@ -1,0 +1,11 @@
+namespace blood_dns_ext
+
+test "DN03 invalid SOA and unrelated authority never populate negative proof" {
+ let name = Name.parse(b"example.test")?
+ let (packet,size) = soa_fixture(3)?
+ assert negative_proof(packet[0..size],0x1234,name,.A) is .Some(_)
+ packet[size-1] = 30
+ packet[size-32] = 0
+ packet[size-31] = 3
+ assert negative_proof(packet[0..size],0x1234,name,.A).is_none()
+}
