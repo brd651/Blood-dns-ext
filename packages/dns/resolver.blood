@@ -65,3 +65,29 @@ pub fn Resolver.addresses(mut r: Resolver, name: Name, kind: QueryType, deadline
  }
  fail Error.Protocol
 }
+/// Preserve wire-level negative SOA metadata through bounded failover.
+pub fn Resolver.classified(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> ClassifiedAnswer
+ needs { Linux, std.Unsafe } fails { Error } {
+ r.queries += 1
+ let last = Error.Timeout
+ let tried = false
+ for _ in 0..r.attempts.to_u64() {
+  for server in r.servers {
+   let now = std.perf.now_ns()
+   if now >= deadline { r.failures += 1; fail Error.Timeout }
+   let until = if deadline-now < r.slice_ns { deadline } else { now+r.slice_ns }
+   if tried { r.retries += 1 }
+   tried = true
+   match try resolve_classified(server,name,kind,until) {
+    .Err(e) => { last = e },
+    .Ok(result) => {
+     if result.error is .Some(.Response { code: 3 }) { r.failures += 1; return result }
+     if result.error.is_none() { return result }
+     if result.error is .Some(e) { last = e }
+    },
+   }
+  }
+ }
+ r.failures += 1
+ fail last
+}

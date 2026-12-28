@@ -1,6 +1,6 @@
 Package {
  name: "blood_dns_runtime"
- version: "1.0.0"
+ version: "1.2.0"
  ffi: Ffi {}
  deps: [
   Dep { name: "blood_dns", source: .Path { path: "../../packages/dns" }, allow_ffi: true },

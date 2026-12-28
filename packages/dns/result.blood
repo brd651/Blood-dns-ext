@@ -1,0 +1,32 @@
+namespace blood_dns
+
+pub enum FamilyResult {
+ Found { answers: Answers, expires_at_ns: u64 },
+ Failed { error: Error },
+}
+pub struct ResolvedHost {
+ pub ipv4: FamilyResult, pub ipv6: FamilyResult,
+ pub expires_at_ns: u64, pub config_generation: u64,
+}
+priv fn expiry(now: u64, ttl: u32) -> u64 {
+ let delta = ttl.to_u64()*1000000000
+ if std.u64.MAX-now < delta { std.u64.MAX } else { now+delta }
+}
+priv fn family(mut r: Resolver, name: Name, kind: QueryType, deadline: u64) -> FamilyResult
+ needs { Linux, std.Unsafe } {
+ match try r.addresses(name,kind,deadline) {
+  .Ok(a) => .Found { answers: a, expires_at_ns: expiry(std.perf.now_ns(),a.ttl) },
+  .Err(error) => .Failed { error },
+ }
+}
+/// Resolve both families independently. Authority remains the caller's original name.
+pub fn Resolver.resolve_host(mut r: Resolver, name: Name, deadline: u64, config_generation: u64) -> ResolvedHost
+ needs { Linux, std.Unsafe } {
+ let ipv4 = family(mut r,name,.A,deadline)
+ let ipv6 = family(mut r,name,.Aaaa,deadline)
+ let now = std.perf.now_ns()
+ let a = match ipv4 { .Found { answers, expires_at_ns } => if answers.len() > 0 { expires_at_ns } else { std.u64.MAX }, .Failed { .. } => std.u64.MAX }
+ let b = match ipv6 { .Found { answers, expires_at_ns } => if answers.len() > 0 { expires_at_ns } else { std.u64.MAX }, .Failed { .. } => std.u64.MAX }
+ let until = if a < b { a } else { b }
+ ResolvedHost { ipv4, ipv6, expires_at_ns: if until == std.u64.MAX { now } else { until }, config_generation }
+}

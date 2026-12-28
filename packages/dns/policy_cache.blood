@@ -1,0 +1,62 @@
+namespace blood_dns
+
+/// One cache per configuration generation. Time arguments use monotonic seconds.
+pub struct PolicyCache {
+ priv positive: Cache, priv negative: NegativeCache, priv generation: u64,
+ priv failures: Vec<FailureEntry>, priv capacity: u64,
+}
+priv struct FailureEntry { name: Name, kind: QueryType, error: Error, until: u64 }
+pub fn PolicyCache.new(capacity: u64, max_ttl: u32, generation: u64) -> PolicyCache fails { Error } {
+ if generation == 0 { fail Error.Invalid }
+ PolicyCache { positive: Cache.new(capacity,max_ttl)?, negative: NegativeCache.new(capacity,max_ttl)?,
+  generation, failures: [], capacity }
+}
+/// Temporary failures use monotonic nanoseconds and a bounded one-second backoff.
+/// These entries never represent authoritative negative answers.
+pub fn PolicyCache.failure(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, now: u64) -> Option<Error> {
+ if generation != c.generation { return .None }
+ for e in c.failures {
+  if e.name.same(name) && qcode(e.kind) == qcode(kind) && now < e.until { return .Some(e.error) }
+ }
+ .None
+}
+pub fn PolicyCache.backoff(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, error: Error, now: u64) -> bool {
+ if generation != c.generation { return false }
+ let temporary = match error {
+  .Timeout => true, .Os { .. } => true,
+  .Response { code } => code == 2 || code == 5,
+  _ => false,
+ }
+ if !temporary { return false }
+ let until = if std.u64.MAX-now < 1000000000 { std.u64.MAX } else { now+1000000000 }
+ let entry = FailureEntry { name, kind, error: error.clone(), until }
+ let victim = 0u64
+ for i in 0..c.failures.len() {
+  let e = c.failures[i]
+  if e.name.same(name) && qcode(e.kind) == qcode(kind) { c.failures[i] = entry; return true }
+  if e.until < c.failures[victim].until { victim = i }
+ }
+ if c.failures.len() < c.capacity { c.failures.push(entry) } else { c.failures[victim] = entry }
+ true
+}
+pub fn PolicyCache.get(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, now: u64)
+ -> Option<(Option<Answers>,Option<Negative>)> {
+ if c.generation != generation { return .None }
+ if c.positive.lookup(name,kind,now) is .Some(a) { return .Some((.Some(a),.None)) }
+ if c.negative.lookup(name,kind,now) is .Some(n) { return .Some((.None,.Some(n))) }
+ .None
+}
+pub fn PolicyCache.put_positive(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64, a: Answers, now: u64) -> bool {
+ if c.generation != generation || a.len() == 0 || a.ttl == 0 { return false }
+ let _ = c.negative.invalidate(name,kind)
+ c.positive.put(name,kind,a,now)
+ true
+}
+/// Supply only the result of negative_ttl for the validated original response.
+pub fn PolicyCache.put_negative(mut c: PolicyCache, name: Name, kind: QueryType, generation: u64,
+ reason: Negative, ttl: u32, now: u64) -> bool {
+ if c.generation != generation || ttl == 0 { return false }
+ let _ = c.positive.invalidate(name,kind)
+ c.negative.put(name,kind,reason,ttl,now)
+ true
+}

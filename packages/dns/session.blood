@@ -6,10 +6,15 @@ pub linear struct Session {
 }
 pub fn Session.start(server: Server, name: Name, kind: QueryType, deadline: u64) -> Session
  needs { Linux, std.Unsafe } fails { Error } {
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
  let id = random_id()?
  let request = [0u8;512]
  let size = query(mut request,id,name,kind)?
  let fd = open_socket(server,false,deadline)?
+ if std.perf.now_ns() >= deadline {
+  let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0)
+  fail Error.Timeout
+ }
  let n = Linux.sendto(fd,request[0..size],size,0x4000,0,0)
  if n < 0 {
   let e = os_error()

@@ -60,6 +60,7 @@ priv fn ready(fd: i32, events: u16, deadline: u64) needs { Linux, std.Unsafe } f
 }
 priv fn open_socket(server: Server, tcp: bool, deadline: u64) -> i32
  needs { Linux, std.Unsafe } fails { Error } {
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
  let p = alloc(40)?
  defer Linux.free(p)
  let (family,size) = address(p,server)
@@ -162,4 +163,42 @@ pub fn resolve(server: Server, name: Name, kind: QueryType, deadline: u64) -> An
   return response(reply[0..count],id,name,kind)?
  }
  response([],id,name,kind)?
+}
+
+/// Preserve validated authority SOA metadata alongside the wire outcome.
+pub struct ClassifiedAnswer {
+ pub answers: Option<Answers>, pub error: Option<Error>, pub negative: Option<(Negative,u32)>,
+}
+pub fn resolve_classified(server: Server, name: Name, kind: QueryType, deadline: u64) -> ClassifiedAnswer
+ needs { Linux, std.Unsafe } fails { Error } {
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let id = random_id()?
+ let request = [0u8;512]
+ let size = query(mut request,id,name,kind)?
+ let fd = open_socket(server,false,deadline)?
+ defer { let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0) }
+ ready(fd,4,deadline)?
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let sent = Linux.sendto(fd,request[0..size],size,0x4000,0,0)
+ if sent < 0 { fail os_error() }
+ if sent.to_u64() != size { fail Error.Protocol }
+ let reply = [0u8;16384]
+ loop {
+  ready(fd,1,deadline)?
+  let capacity = reply.len()
+  let n = Linux.recvfrom(fd,mut reply,capacity,0x20,0,0)
+  if n < 0 { let code = errno(); if code == 4 || code == 11 { continue }; fail Error.Os { code } }
+  let count = n.to_u64()
+  if count < 12 || u16be(reply,0) != id { continue }
+  let length = count
+  if count > reply.len() || (reply[2] & 2) != 0 {
+   length = tcp_query(server,request[0..size],mut reply,deadline)?
+  }
+  let negative = negative_ttl(reply[0..length],id,name,kind)
+  return match try response(reply[0..length],id,name,kind) {
+   .Ok(a) => ClassifiedAnswer { answers: .Some(a), error: .None, negative },
+   .Err(e) => ClassifiedAnswer { answers: .None, error: .Some(e), negative },
+  }
+ }
+ ClassifiedAnswer { answers: .None, error: .Some(.Protocol), negative: .None }
 }

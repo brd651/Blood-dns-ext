@@ -1,4 +1,6 @@
-# Blood DNS 1.0.0
+# Blood DNS 1.2.0
+
+[Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
 
 Native Blood client resolver and DNS wire codec for Linux x86-64. The
 workspace targets Blood 0.0.25 and its standard library. Build with
@@ -92,7 +94,48 @@ session. The owner still enforces the deadline and drives cancellation.
 
 ## Release checks
 
-Run `make qualify` to build and check the 1.0.0 artifacts. See the
+Run `make qualify` to build and check the 1.2.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[core API snapshot](docs/api-1.0.txt) records the package grants and declarations.
+[API snapshot](docs/api-1.2.txt) records the package grants and declarations.
+
+## Coordinated resolution
+
+The additive 1.2 API exposes `Resolver.resolve_host` with separate `FamilyResult`
+values, monotonic nanosecond expiry and a caller-supplied configuration generation.
+`ConfigOptions` and `load_config` opt into bounded Linux configuration reads.
+`reload_config` constructs a new snapshot without changing the old one on failure.
+`PolicyCache` isolates entries by generation and accepts validated negative TTLs.
+
+`ResolverCoordinator` owns shared upstream work independently of subscription
+tickets. Subscribe with a server, name, type, generation, subscriber deadline
+and upstream deadline. Drive `advance` when the borrowed descriptor is ready
+and use `poll` for the result. Cancel or release every ticket when finished.
+Subscribers share a lookup only with the same name, query type, configuration
+generation, ordered endpoints and retry policy. The upstream deadline belongs
+to the original operation. Each subscriber retains its own deadline. Use
+`ResolverCoordinator.stats` for attempts, joins, cancellations and failures.
+The first subscriber can cancel without interrupting other subscribers.
+The caller must enforce deadlines while no descriptor is ready. Detach poller
+registrations before cancelling the last ticket or shutting down. After an
+advance, refresh interest and descriptor registration. When UDP switches to TCP,
+remove the old registration before calling `release_retired`. The optional
+runtime adapter supplies registration helpers. Use the original HTTP authority
+for HTTP Host and TLS identity when connecting to a resolved address.
+
+For synchronous cached resolution, construct `CachedResolver` from a
+`ConfigSnapshot`. Replace the snapshot and cache together after a successful
+reload. `ConfigSnapshot.candidates` exposes configured search expansion.
+The cache stores positive answers and validated SOA-derived negatives automatically.
+Temporary failures have a separate bounded one-second backoff and never become
+authoritative negatives. The wire classifier excludes truncated or mismatched
+responses and unsupported negative forms from negative caching.
+
+For asynchronous server failover use `ResolverCoordinator.subscribe_resolver`
+with a configured `Resolver`. Drive `advance` on readiness and on attempt
+timer expiry even when no descriptor is ready. The original upstream deadline
+bounds retries. Detach the old registration and call `release_retired` after
+a descriptor switch before registering the replacement. A subscriber deadline
+can expire independently of the upstream deadline. On completion or timeout,
+detach registrations and cancel each ticket. Retain the previous configuration
+generation until its outstanding work has drained.

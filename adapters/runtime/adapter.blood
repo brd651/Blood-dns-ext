@@ -18,3 +18,136 @@ pub fn Interest.detach(i: Interest, mut poller: brt_events.Poller)
  needs { brt_events.Native, std.Unsafe } fails { brt_events.Error } {
  poller.remove(i.registration)?
 }
+
+/// A registration borrows the coordinator socket. Detach before cancelling a
+/// subscription or shutting down the coordinator. Reattach after advancement.
+pub struct CoordinatorInterest {
+ priv registration: brt_events.Registration, priv fd: i32, priv ticket: blood_dns.Subscription,
+}
+pub fn attach_coordinator(mut poller: brt_events.Poller, coordinator: blood_dns.ResolverCoordinator,
+ ticket: blood_dns.Subscription) -> CoordinatorInterest needs { brt_events.Native, std.Unsafe } fails { brt_events.Error } {
+ let .Some(fd) = coordinator.fd(ticket) else { fail brt_events.Error.Stale }
+ let mask = if coordinator.interest(ticket) == 4 { brt_events.WRITE } else { brt_events.READ }
+ let registration = poller.add(fd,mask)?
+ CoordinatorInterest { registration, fd, ticket }
+}
+pub fn CoordinatorInterest.receive(i: CoordinatorInterest, event: brt_events.Event, poller: brt_events.Poller,
+ mut coordinator: blood_dns.ResolverCoordinator, ticket: blood_dns.Subscription)
+ needs { blood_dns.Linux, std.Unsafe } {
+ if event.registration != i.registration || !poller.current(i.registration) || !i.ticket.same(ticket) { return }
+ let .Some(fd) = coordinator.fd(ticket) else { return }
+ if fd != i.fd { return }
+ coordinator.advance(ticket)
+}
+pub fn CoordinatorInterest.detach(i: CoordinatorInterest, mut poller: brt_events.Poller)
+ needs { brt_events.Native, std.Unsafe } fails { brt_events.Error } {
+ poller.remove(i.registration)?
+}
+
+priv fn late_event_check(mut poller: brt_events.Poller, mut coordinator: blood_dns.ResolverCoordinator,
+ ticket: blood_dns.Subscription) -> bool needs { brt_events.Native, blood_dns.Linux, std.Unsafe }
+ fails { brt_events.Error } {
+ let interest = attach_coordinator(mut poller,coordinator,ticket)?
+ let events: Vec<brt_events.Event> = []
+ let _ = poller.poll(100,mut events)?
+ interest.detach(mut poller)?
+ let cancelled = coordinator.cancel(ticket)
+ for event in events { interest.receive(event,poller,mut coordinator,ticket) }
+ cancelled && coordinator.fd(ticket).is_none()
+}
+test "late readiness cannot advance a cancelled subscription" {
+ provide { brt_events.Native, blood_dns.Linux, std.Unsafe } {
+  let coordinator = blood_dns.ResolverCoordinator.new(2,4)?
+  let name = blood_dns.Name.parse(b"late.test")?
+  let deadline = std.perf.now_ns()+2000000000
+  let ticket = coordinator.subscribe(blood_dns.Server.V4 { ip: 0x7f000001, port: 53 },
+    name,.A,1,deadline,deadline)?
+  let poller = brt_events.Poller.new(2)?
+  let result = try late_event_check(mut poller,mut coordinator,ticket)
+  coordinator.shutdown()
+  poller.close()
+  assert result is .Ok(true)
+ }
+}
+priv fn next_event(mut poller: brt_events.Poller) -> Option<brt_events.Event>
+ needs { brt_events.Native, std.Unsafe } {
+ let events: Vec<brt_events.Event> = []
+ match try poller.poll(1000,mut events) {
+  .Ok(_) => if events.len() > 0 { .Some(events[0]) } else { .None },
+  .Err(_) => .None,
+ }
+}
+priv fn switch_check(mut poller: brt_events.Poller) -> bool
+ needs { brt_events.Native, blood_dns.Linux, std.Unsafe } {
+ let p = blood_dns.Linux.alloc(64,1)
+ if p == 0 { return false }
+ defer blood_dns.Linux.free(p)
+ std.ffi.MutPtr.from_raw<u16>(p).write(2)
+ std.ffi.MutPtr.from_raw<u8>(p+4).write(127)
+ std.ffi.MutPtr.from_raw<u8>(p+7).write(1)
+ let raw = blood_dns.Linux.call(41,2,0x80002,0,0,0,0)
+ if raw < 0 { return false }
+ let udp = raw.to_i32()
+ defer { let _ = blood_dns.Linux.call(3,udp.to_u64(),0,0,0,0,0) }
+ if blood_dns.Linux.call(49,udp.to_u64(),p,16,0,0,0) < 0 { return false }
+ std.ffi.MutPtr.from_raw<u32>(p+32).write(32)
+ if blood_dns.Linux.call(51,udp.to_u64(),p,p+32,0,0,0) < 0 { return false }
+ let port = (std.ffi.Ptr.from_raw<u8>(p+2).read().to_u16() << 8) | std.ffi.Ptr.from_raw<u8>(p+3).read().to_u16()
+ let tcp_raw = blood_dns.Linux.call(41,2,0x80001,0,0,0,0)
+ if tcp_raw < 0 { return false }
+ let tcp = tcp_raw.to_i32()
+ defer { let _ = blood_dns.Linux.call(3,tcp.to_u64(),0,0,0,0,0) }
+ if blood_dns.Linux.call(49,tcp.to_u64(),p,16,0,0,0) < 0 ||
+    blood_dns.Linux.call(50,tcp.to_u64(),1,0,0,0,0) < 0 { return false }
+ let coordinator = blood_dns.ResolverCoordinator.new(1,128) catch { _ => return false }
+ let name = blood_dns.Name.parse(b"switch.test") catch { _ => return false }
+ let until = std.perf.now_ns()+5000000000
+ let server = blood_dns.Server.V4 { ip: 0x7f000001, port }
+ let tickets: Vec<blood_dns.Subscription> = []
+ for _ in 0..100 {
+  let t = coordinator.subscribe(server,name,.A,1,until,until) catch { _ => { coordinator.shutdown(); return false } }
+  tickets.push(t)
+ }
+ let ticket = tickets[99]
+ let .Some(old_fd) = coordinator.fd(ticket) else { coordinator.shutdown(); return false }
+ let interest = attach_coordinator(mut poller,coordinator,ticket) catch { _ => { coordinator.shutdown(); return false } }
+ let .Some(writable) = next_event(mut poller) else { coordinator.shutdown(); return false }
+ interest.receive(writable,poller,mut coordinator,ticket)
+ let _ = interest.detach(mut poller) catch { _ => { coordinator.shutdown(); return false } }
+ let read_interest = attach_coordinator(mut poller,coordinator,ticket) catch { _ => { coordinator.shutdown(); return false } }
+ let packet = [0u8;512]
+ let addr = [0u8;32]
+ let addr_size = [32u32]
+ let n = blood_dns.Linux.recv_peer(udp,mut packet,512,0,mut addr,mut addr_size)
+ if n < 12 || n > 512 { let _ = try read_interest.detach(mut poller); coordinator.shutdown(); return false }
+ packet[2] = 0x83; packet[3] = 0x80
+ if blood_dns.Linux.send_peer(udp,packet[0..n.to_u64()],n.to_u64(),0x4000,addr,addr_size[0]) != n {
+  let _ = try read_interest.detach(mut poller); coordinator.shutdown(); return false
+ }
+ let .Some(readable) = next_event(mut poller) else { let _ = try read_interest.detach(mut poller); coordinator.shutdown(); return false }
+ read_interest.receive(readable,poller,mut coordinator,ticket)
+ let .Some(new_fd) = coordinator.fd(ticket) else { let _ = try read_interest.detach(mut poller); coordinator.shutdown(); return false }
+ let old_open = blood_dns.Linux.call(72,old_fd.to_u64(),1,0,0,0,0) >= 0
+ let detached = (try read_interest.detach(mut poller)).is_ok()
+ coordinator.release_retired(ticket)
+ let old_closed = blood_dns.Linux.call(72,old_fd.to_u64(),1,0,0,0,0) < 0
+ let changed = old_fd != new_fd
+ let fresh = attach_coordinator(mut poller,coordinator,ticket) catch { _ => { coordinator.shutdown(); return false } }
+ // A queued event from the removed registration must never drive the new socket.
+ read_interest.receive(readable,poller,mut coordinator,ticket)
+ let active = poller.current(fresh.registration)
+ let _ = fresh.detach(mut poller) catch { _ => { coordinator.shutdown(); return false } }
+ let first_cancelled = coordinator.cancel(tickets[0])
+ let still_active = coordinator.fd(ticket).is_some()
+ for i in 1..100 { let _ = coordinator.cancel(tickets[i]) }
+ coordinator.shutdown()
+ old_open && old_closed && changed && detached && active && first_cancelled && still_active
+}
+test "epoll registration survives UDP to TCP switch without descriptor reuse" {
+ provide { brt_events.Native, blood_dns.Linux, std.Unsafe } {
+  let poller = brt_events.Poller.new(4)?
+  let ok = switch_check(mut poller)
+  poller.close()
+  assert ok
+ }
+}

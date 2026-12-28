@@ -1,6 +1,6 @@
 Package {
  name: "blood_dns"
- version: "1.0.0"
+ version: "1.2.0"
  test_caps: [.Scheduler]
  ffi: Ffi { symbols: ["syscall", "calloc", "free", "__errno_location", "sendto", "recvfrom"] }
 }

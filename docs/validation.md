@@ -1,4 +1,16 @@
-# Blood-dns 1.0.0 compatibility and validation
+# Blood-dns compatibility and validation
+
+## 1.2.0
+
+The coordinator owns sockets independently of its subscribers. The adapter
+tests drive epoll through a UDP-to-TCP switch and check shared work with
+100 subscriptions. Detach before retiring the old descriptor or cancelling
+the last ticket. Cached results carry the active configuration generation.
+The peer tests use loopback with explicit local servers.
+
+See [release checks](release.md) and the [current API snapshot](api-1.2.txt).
+
+## Historical 1.0.0 baseline
 
 The original single-server resolve call remains available. Use
 `Resolver` for failover and bounded alias follow-up. Callers choose whether
@@ -20,7 +32,7 @@ A Session implements one nonblocking UDP exchange. The caller drives
 readiness, closes the session and selects the full resolver for TCP
 fallback. DNSSEC, authoritative service and encrypted DNS are outside scope.
 
-## Reproducing the release checks
+### Historical release checks
 
 Linux x86-64, Blood 0.0.25 and its bundled standard library, Clang 21,
 GNU Make, binutils, coreutils and Python 3 were used. Set `BLOOD` and
